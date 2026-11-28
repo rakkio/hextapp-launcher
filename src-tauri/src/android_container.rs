@@ -342,37 +342,67 @@ pub fn start_container_with_mode(
         "full",
     ];
 
-    if cfg!(target_os = "windows") && minimized {
-        let exe_str = emu.to_string_lossy().replace('\'', "''");
-        let arg_list = args
-            .iter()
-            .map(|a| format!("'{}'", a.replace('\'', "''")))
-            .collect::<Vec<_>>()
-            .join(", ");
-        cmd_hidden("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                &format!("Start-Process -FilePath '{exe_str}' -ArgumentList @({arg_list}) -WindowStyle Minimized"),
-            ])
-            .spawn()
-            .map_err(|e| format!("Failed to pre-warm Android OS '{target}': {e}"))?;
-    } else {
-        // Direct GPU-accelerated native window (no scrcpy encoding lag, no phone skin, no boot anim).
-        cmd_hidden(&emu)
-            .args(args)
-            .spawn()
-            .map_err(|e| format!("Failed to start Android OS '{target}': {e}"))?;
+    // Direct GPU-accelerated native window (no scrcpy encoding lag, no phone skin, no boot anim).
+    cmd_hidden(&emu)
+        .args(args)
+        .spawn()
+        .map_err(|e| format!("Failed to start Android OS '{target}': {e}"))?;
+
+    if minimized {
+        std::thread::spawn(move || {
+            for _ in 0..40 {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                if minimize_android_window() {
+                    break;
+                }
+            }
+        });
     }
 
     Ok(target)
 }
 
 #[cfg(target_os = "windows")]
+fn minimize_android_window() -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextW, ShowWindow, SW_MINIMIZE,
+    };
+
+    static FOUND: AtomicBool = AtomicBool::new(false);
+    FOUND.store(false, Ordering::SeqCst);
+
+    unsafe extern "system" fn cb(hwnd: HWND, _lparam: LPARAM) -> BOOL {
+        let mut buf = [0u16; 256];
+        let len = GetWindowTextW(hwnd, &mut buf);
+        if len > 0 {
+            let title = String::from_utf16_lossy(&buf[..len as usize]);
+            if title.contains("Android Emulator") {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                FOUND.store(true, Ordering::SeqCst);
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
+    }
+
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(0));
+    }
+    FOUND.load(Ordering::SeqCst)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn minimize_android_window() -> bool {
+    true
+}
+
+#[cfg(target_os = "windows")]
 pub fn focus_android_window() {
     use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowTextW, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_RESTORE,
+        EnumWindows, GetWindowTextW, SetForegroundWindow, ShowWindow, SW_RESTORE,
     };
 
     unsafe extern "system" fn cb(hwnd: HWND, _lparam: LPARAM) -> BOOL {
@@ -380,7 +410,7 @@ pub fn focus_android_window() {
         let len = GetWindowTextW(hwnd, &mut buf);
         if len > 0 {
             let title = String::from_utf16_lossy(&buf[..len as usize]);
-            if title.contains("Android Emulator") && (title.contains("Hextapp") || IsWindowVisible(hwnd).as_bool()) {
+            if title.contains("Android Emulator") {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
                 let _ = SetForegroundWindow(hwnd);
                 return BOOL(0);
