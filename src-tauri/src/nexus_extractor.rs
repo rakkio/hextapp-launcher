@@ -1,0 +1,225 @@
+use std::fs::{self, File};
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// Returns expected total uncompressed bytes when known from archive metadata.
+pub fn expected_uncompressed_bytes(archive_path: &Path) -> u64 {
+    let ext = archive_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "nx6r" {
+        if let Ok(info) = nexus_compress::nx6r::read_info(archive_path) {
+            return info.raw_total_bytes;
+        }
+    }
+    fs::metadata(archive_path).map(|m| m.len()).unwrap_or(0)
+}
+
+/// Computes current total bytes written inside `dir` for real extraction progress tracking.
+pub fn dir_size_bytes(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if let Ok(md) = entry.metadata() {
+                total = total.saturating_add(md.len());
+            }
+        }
+    }
+    total
+}
+
+/// Detects archive type from magic bytes first, then falls back to file extension.
+fn detect_archive_format(archive_path: &Path) -> Result<&'static str, String> {
+    let ext = archive_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if let Ok(mut f) = File::open(archive_path) {
+        use std::io::Read;
+        let mut magic = [0u8; 6];
+        let n = f.read(&mut magic).unwrap_or(0);
+        if n >= 4 && (magic[..4].eq_ignore_ascii_case(b"<!DO") || magic[..4].eq_ignore_ascii_case(b"<htm")) {
+            return Err("Downloaded file is an HTML web page, not a game archive.".to_string());
+        }
+        if n >= 4 && &magic[..4] == b"NXS\0" {
+            return Ok("nx6r");
+        }
+        if n >= 4 && &magic[..4] == b"NXS6" {
+            return Ok("nxs6");
+        }
+        if n >= 4 && &magic[..4] == b"NXAR" {
+            return Ok("nxar");
+        }
+        if n >= 4 && &magic[..4] == b"PK\x03\x04" {
+            if ext == "apk" {
+                return Ok("apk");
+            }
+            // Even if a mirror saved an APK with .zip or generic extension, detect AndroidManifest.xml at root.
+            if let Ok(zf) = File::open(archive_path) {
+                if let Ok(mut za) = zip::ZipArchive::new(zf) {
+                    if za.by_name("AndroidManifest.xml").is_ok() {
+                        return Ok("apk");
+                    }
+                }
+            }
+            return Ok("zip");
+        }
+        if n >= 6 && &magic[..6] == b"7z\xBC\xAF\x27\x1C" {
+            return Ok("7z");
+        }
+    }
+
+    match ext.as_str() {
+        "apk" => Ok("apk"),
+        "nx6r" => Ok("nx6r"),
+        "nxar" => Ok("nxar"),
+        "nxs6" | "nxs" => Ok("nxs6"),
+        "zip" => Ok("zip"),
+        "7z" => Ok("7z"),
+        other => Err(format!("Unsupported archive format: .{other}")),
+    }
+}
+
+/// Extracts any supported archive (.nx6r, .nxs6, .nxar, .zip, .7z, or preserves .apk) into `output_dir`.
+/// Uses the embedded `nexus_compress` crate natively for all Nexus formats.
+pub fn extract_archive(archive_path: &Path, output_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    fs::create_dir_all(output_dir).map_err(|e| format!("Failed to create output dir: {e}"))?;
+
+    match detect_archive_format(archive_path)? {
+        "apk" => {
+            let fname = archive_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| {
+                    if n.to_ascii_lowercase().ends_with(".apk") {
+                        n.to_string()
+                    } else {
+                        format!("{n}.apk")
+                    }
+                })
+                .unwrap_or_else(|| "app.apk".to_string());
+            let dest = output_dir.join(fname);
+            fs::copy(archive_path, &dest).map_err(|e| format!("Failed to copy APK: {e}"))?;
+            Ok(vec![dest])
+        }
+        "nx6r" => nexus_compress::nx6r::unpack_nx6r(archive_path, output_dir)
+            .map_err(|e| format!("NX6R extraction failed: {e}")),
+        "nxar" => {
+            let bytes = fs::read(archive_path)
+                .map_err(|e| format!("Failed to read NXAR archive: {e}"))?;
+            let res = nexus_compress::nxar::decompress_directory(&bytes, output_dir)
+                .map_err(|e| format!("NXAR extraction failed: {e}"))?;
+            Ok(res
+                .entries
+                .into_iter()
+                .map(|entry| output_dir.join(entry.path))
+                .collect())
+        }
+        "nxs6" => extract_solid_archive(archive_path, output_dir),
+        "zip" => extract_zip(archive_path, output_dir),
+        "7z" => {
+            sevenz_rust::decompress_file(archive_path, output_dir)
+                .map_err(|e| format!("7z extraction failed: {e}"))?;
+            collect_files(output_dir)
+        }
+        other => Err(format!("Unsupported archive format: .{other}")),
+    }
+}
+
+fn extract_solid_archive(archive_path: &Path, output_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let bytes = fs::read(archive_path)
+        .map_err(|e| format!("Failed to read NXS6 archive: {e}"))?;
+
+    // Try chunked extraction first; fall back to single-stream solid decompress.
+    if let Ok(names) = nexus_compress::solid_archive::extract_files_chunked(&bytes, None, output_dir)
+    {
+        return Ok(names.into_iter().map(|n| output_dir.join(n)).collect());
+    }
+
+    let (entries, payload) = nexus_compress::solid_archive::decompress(&bytes)
+        .map_err(|e| format!("NXS6 extraction failed: {e}"))?;
+
+    let mut extracted = Vec::with_capacity(entries.len());
+    let mut offset = 0usize;
+    for entry in entries {
+        let len = entry.original_size as usize;
+        let end = offset.saturating_add(len).min(payload.len());
+        let dest = sanitize_join(output_dir, &entry.name)?;
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("Create dir failed: {e}"))?;
+        }
+        fs::write(&dest, &payload[offset..end])
+            .map_err(|e| format!("Write extracted file failed: {e}"))?;
+        extracted.push(dest);
+        offset = end;
+    }
+    Ok(extracted)
+}
+
+fn extract_zip(archive_path: &Path, output_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let file = File::open(archive_path).map_err(|e| format!("Open zip failed: {e}"))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("Invalid zip: {e}"))?;
+    let mut out = Vec::new();
+
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("Zip entry error: {e}"))?;
+        let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+            continue;
+        };
+        let dest = output_dir.join(rel);
+        if entry.is_dir() {
+            fs::create_dir_all(&dest).map_err(|e| format!("Create zip dir failed: {e}"))?;
+        } else {
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("Create zip parent failed: {e}"))?;
+            }
+            let mut outfile =
+                File::create(&dest).map_err(|e| format!("Create zip file failed: {e}"))?;
+            io::copy(&mut entry, &mut outfile)
+                .map_err(|e| format!("Extract zip file failed: {e}"))?;
+            out.push(dest);
+        }
+    }
+    Ok(out)
+}
+
+fn sanitize_join(base: &Path, rel: &str) -> Result<PathBuf, String> {
+    let clean = rel.trim_start_matches(['/', '\\']);
+    let rel_path = Path::new(clean);
+    for comp in rel_path.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err(format!("Unsafe path traversal in archive entry: {rel}"));
+        }
+    }
+    Ok(base.join(rel_path))
+}
+
+fn collect_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let rd = fs::read_dir(&cur).map_err(|e| format!("Read dir failed: {e}"))?;
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                out.push(p);
+            }
+        }
+    }
+    Ok(out)
+}

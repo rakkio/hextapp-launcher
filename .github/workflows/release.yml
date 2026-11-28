@@ -1,0 +1,52 @@
+name: Release Hextapp Launcher
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout hextapp-launcher
+        uses: actions/checkout@v4
+        with:
+          path: hextapp-launcher
+
+      - name: Checkout nexus-compress sibling crate
+        uses: actions/checkout@v4
+        with:
+          repository: rakkio/nexus-compress
+          path: nexus-compress
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install LLVM / libclang for ryg-rans-sys
+        run: choco install llvm -y
+
+      - name: Install frontend dependencies
+        working-directory: hextapp-launcher
+        run: npm install
+
+      - name: Build Tauri Windows Installer
+        working-directory: hextapp-launcher
+        env:
+          LIBCLANG_PATH: C:\Program Files\LLVM\bin
+        run: npx tauri build
+
+      - name: Upload Release Assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            hextapp-launcher/src-tauri/target/release/bundle/nsis/*.exe
+            hextapp-launcher/src-tauri/target/release/bundle/msi/*.msi

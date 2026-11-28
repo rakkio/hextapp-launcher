@@ -1,0 +1,51 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Hextapp Launcher",
+  "version": "0.1.0",
+  "identifier": "com.hextapp.launcher",
+  "build": {
+    "frontendDist": "../dist",
+    "devUrl": "http://localhost:1420",
+    "beforeDevCommand": "npm run dev",
+    "beforeBuildCommand": "npm run build"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "title": "Hextapp Launcher",
+        "label": "main",
+        "width": 1280,
+        "height": 820,
+        "minWidth": 960,
+        "minHeight": 640,
+        "resizable": true,
+        "backgroundColor": "#09090d"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self' https://api.hextapp.com https://*.hextapp.com; img-src 'self' data: https: http:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; frame-src https://acceptable.a-ads.com https://*.a-ads.com; connect-src 'self' ipc: http://ipc.localhost https://api.hextapp.com https://api.github.com https://*.backblazeb2.com https:;"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "category": "Game",
+    "shortDescription": "Hextapp Desktop Launcher with embedded NexusCompress engine and Emulator Manager",
+    "longDescription": "Download, decompress (.nx6r/.nxs6/.nxar), manage emulators and BIOS, and launch PC & Retro games in 1 click."
+  },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": ["hextapp"]
+      }
+    }
+  }
+}

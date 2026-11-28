@@ -1,0 +1,1216 @@
+mod android_container;
+mod detector;
+mod emulators;
+mod models;
+mod nexus_extractor;
+mod win_embed;
+
+use directories::UserDirs;
+use futures_util::StreamExt;
+use models::{
+    DownloadProgress, EmulatorStatus, ExecutableCandidate, LauncherSettings, LibraryItem,
+};
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Emitter, Manager, State};
+use uuid::Uuid;
+
+struct AppState {
+    data_dir: PathBuf,
+    library: Mutex<Vec<LibraryItem>>,
+    settings: Mutex<LauncherSettings>,
+    cancellations: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    auth_token: Mutex<Option<String>>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct AuthSession {
+    token: String,
+}
+
+fn default_settings() -> LauncherSettings {
+    let base = UserDirs::new()
+        .and_then(|u| u.home_dir().to_str().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."));
+    LauncherSettings {
+        games_dir: base.join("HextappGames").to_string_lossy().to_string(),
+        emulators_dir: base.join("HextappEmulators").to_string_lossy().to_string(),
+        delete_archive_after_extract: true,
+    }
+}
+
+fn load_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn save_json<T: serde::Serialize>(path: &Path, val: &T) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Create dir failed: {e}"))?;
+    }
+    let body = serde_json::to_string_pretty(val).map_err(|e| format!("Serialize error: {e}"))?;
+    fs::write(path, body).map_err(|e| format!("Write file failed: {e}"))
+}
+
+fn emit_progress(app: &AppHandle, payload: DownloadProgress) {
+    let _ = app.emit("task-progress", payload);
+}
+
+#[tauri::command]
+async fn graphql_query(
+    state: State<'_, AppState>,
+    query: String,
+    variables: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    let token = state.auth_token.lock().unwrap().clone();
+    run_graphql(&query, variables, token.as_deref()).await
+}
+
+async fn run_graphql(
+    query: &str,
+    variables: Option<serde_json::Value>,
+    token: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let client = reqwest::Client::new();
+    let payload = serde_json::json!({
+        "query": query,
+        "variables": variables.unwrap_or_else(|| serde_json::json!({}))
+    });
+    let mut req = client
+        .post("https://api.hextapp.com/graphql")
+        .header("Content-Type", "application/json");
+    if let Some(tok) = token {
+        if !tok.is_empty() {
+            req = req.header("Authorization", format!("Bearer {tok}"));
+        }
+    }
+    let resp = req
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("GraphQL request failed: {e}"))?;
+
+    let status = resp.status();
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid GraphQL JSON ({status}): {e}"))?;
+
+    if !status.is_success() {
+        return Err(format!("GraphQL HTTP {status}: {json}"));
+    }
+    Ok(json)
+}
+
+fn extract_gql_error(json: &serde_json::Value) -> Option<String> {
+    json.get("errors")
+        .and_then(|e| e.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|first| first.get("message"))
+        .and_then(|m| m.as_str())
+        .map(|s| s.to_string())
+}
+
+#[tauri::command]
+async fn auth_login(
+    state: State<'_, AppState>,
+    identifier: String,
+    password: String,
+) -> Result<serde_json::Value, String> {
+    let q = "mutation Login($input: LoginInput!) { login(input: $input) { token user { id name username email avatar role } } }";
+    let vars = serde_json::json!({ "input": { "email": identifier, "password": password } });
+    let json = run_graphql(q, Some(vars), None).await?;
+    if let Some(err) = extract_gql_error(&json) {
+        return Err(err);
+    }
+    let login_data = json
+        .get("data")
+        .and_then(|d| d.get("login"))
+        .ok_or_else(|| "Unexpected login response".to_string())?;
+    let token = login_data
+        .get("token")
+        .and_then(|t| t.as_str())
+        .ok_or_else(|| "Missing token".to_string())?
+        .to_string();
+    let user = login_data
+        .get("user")
+        .cloned()
+        .ok_or_else(|| "Missing user".to_string())?;
+
+    save_json(&state.data_dir.join("auth_session.json"), &AuthSession { token: token.clone() })?;
+    *state.auth_token.lock().unwrap() = Some(token);
+    Ok(user)
+}
+
+#[tauri::command]
+async fn auth_register(
+    state: State<'_, AppState>,
+    name: String,
+    username: String,
+    email: String,
+    password: String,
+) -> Result<serde_json::Value, String> {
+    let q = "mutation Register($input: RegisterInput!) { register(input: $input) { token user { id name username email avatar role } } }";
+    let vars = serde_json::json!({
+        "input": {
+            "name": name,
+            "username": username,
+            "email": email,
+            "password": password
+        }
+    });
+    let json = run_graphql(q, Some(vars), None).await?;
+    if let Some(err) = extract_gql_error(&json) {
+        return Err(err);
+    }
+    let reg_data = json
+        .get("data")
+        .and_then(|d| d.get("register"))
+        .ok_or_else(|| "Unexpected register response".to_string())?;
+    let token = reg_data
+        .get("token")
+        .and_then(|t| t.as_str())
+        .ok_or_else(|| "Missing token".to_string())?
+        .to_string();
+    let user = reg_data
+        .get("user")
+        .cloned()
+        .ok_or_else(|| "Missing user".to_string())?;
+
+    save_json(&state.data_dir.join("auth_session.json"), &AuthSession { token: token.clone() })?;
+    *state.auth_token.lock().unwrap() = Some(token);
+    Ok(user)
+}
+
+#[tauri::command]
+async fn auth_me(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let token = state.auth_token.lock().unwrap().clone();
+    let Some(tok) = token else {
+        return Ok(serde_json::Value::Null);
+    };
+    let q = "query CurrentUser { user { id name username email avatar role } }";
+    let json = run_graphql(q, None, Some(&tok)).await?;
+    let user = json
+        .get("data")
+        .and_then(|d| d.get("user"))
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    if user.is_null() {
+        let _ = fs::remove_file(state.data_dir.join("auth_session.json"));
+        *state.auth_token.lock().unwrap() = None;
+    }
+    Ok(user)
+}
+
+#[tauri::command]
+fn auth_logout(state: State<'_, AppState>) -> Result<(), String> {
+    let _ = fs::remove_file(state.data_dir.join("auth_session.json"));
+    *state.auth_token.lock().unwrap() = None;
+    Ok(())
+}
+
+#[tauri::command]
+fn get_settings(state: State<'_, AppState>) -> LauncherSettings {
+    state.settings.lock().unwrap().clone()
+}
+
+#[tauri::command]
+fn save_settings(state: State<'_, AppState>, settings: LauncherSettings) -> Result<(), String> {
+    save_json(&state.data_dir.join("settings.json"), &settings)?;
+    *state.settings.lock().unwrap() = settings;
+    Ok(())
+}
+
+#[tauri::command]
+fn get_library(state: State<'_, AppState>) -> Vec<LibraryItem> {
+    state.library.lock().unwrap().clone()
+}
+
+#[tauri::command]
+fn get_emulators(state: State<'_, AppState>) -> Result<Vec<EmulatorStatus>, String> {
+    let emu_dir = PathBuf::from(&state.settings.lock().unwrap().emulators_dir);
+    emulators::list_emulator_statuses(&emu_dir)
+}
+
+#[tauri::command]
+fn get_registry_json() -> String {
+    include_str!("../../emulators-registry.json").to_string()
+}
+
+#[tauri::command]
+fn scan_executables(install_path: String) -> Vec<ExecutableCandidate> {
+    detector::scan_pc_executables(Path::new(&install_path))
+}
+
+#[tauri::command]
+fn set_item_executable(
+    state: State<'_, AppState>,
+    item_id: String,
+    executable_path: String,
+    is_installer: bool,
+) -> Result<LibraryItem, String> {
+    let mut lib = state.library.lock().unwrap();
+    let item = lib
+        .iter_mut()
+        .find(|i| i.id == item_id)
+        .ok_or_else(|| "Item not found in library".to_string())?;
+    item.executable_path = Some(executable_path);
+    item.is_installer = is_installer;
+    item.status = "installed".to_string();
+    let updated = item.clone();
+    save_json(&state.data_dir.join("library.json"), &*lib)?;
+    Ok(updated)
+}
+
+#[tauri::command]
+fn get_android_container_status(
+    state: State<'_, AppState>,
+) -> android_container::AndroidContainerStatus {
+    let emu_dir = PathBuf::from(&state.settings.lock().unwrap().emulators_dir);
+    android_container::get_status(&emu_dir)
+}
+
+#[tauri::command]
+fn start_android_container(avd_name: Option<String>) -> Result<String, String> {
+    android_container::start_container(avd_name)
+}
+
+#[tauri::command]
+fn stop_android_container(state: State<'_, AppState>) -> Result<(), String> {
+    let emu_dir = PathBuf::from(&state.settings.lock().unwrap().emulators_dir);
+    android_container::stop_container(&emu_dir)
+}
+
+#[tauri::command]
+async fn embed_android_window() -> Result<bool, String> {
+    Ok(false)
+}
+
+#[tauri::command]
+fn set_android_window_visible(_visible: bool) {}
+
+#[tauri::command]
+fn send_android_key(state: State<'_, AppState>, keycode: i32) -> Result<(), String> {
+    let emu_dir = PathBuf::from(&state.settings.lock().unwrap().emulators_dir);
+    let Some(adb) = android_container::find_adb(&emu_dir) else {
+        return Err("ADB not found".to_string());
+    };
+    Command::new(adb)
+        .args(["shell", "input", "keyevent", &keycode.to_string()])
+        .spawn()
+        .map_err(|e| format!("Failed to send keyevent: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn launch_game(state: State<'_, AppState>, item_id: String) -> Result<(), String> {
+    let item = {
+        let lib = state.library.lock().unwrap();
+        lib.iter()
+            .find(|i| i.id == item_id)
+            .cloned()
+            .ok_or_else(|| "Item not found in library".to_string())?
+    };
+
+    if item.item_type == "android" {
+        let emu_dir = PathBuf::from(&state.settings.lock().unwrap().emulators_dir);
+        let apk = item
+            .executable_path
+            .as_deref()
+            .map(PathBuf::from)
+            .ok_or_else(|| "No .apk file found in extracted folder".to_string())?;
+        return android_container::install_and_launch_apk(&state.data_dir, &emu_dir, &apk).await;
+    }
+
+    if item.item_type == "retro" {
+        let emu_dir = PathBuf::from(&state.settings.lock().unwrap().emulators_dir);
+        let console = item
+            .console_slug
+            .as_deref()
+            .ok_or_else(|| "Retro item missing consoleSlug".to_string())?;
+        let rom_path = item
+            .executable_path
+            .as_deref()
+            .map(PathBuf::from)
+            .ok_or_else(|| "ROM file not detected in install folder".to_string())?;
+        return emulators::launch_retro_rom(&emu_dir, console, &rom_path).await;
+    }
+
+    let exe = item
+        .executable_path
+        .as_deref()
+        .ok_or_else(|| "No executable selected for this game".to_string())?;
+    let exe_path = Path::new(exe);
+    if !exe_path.exists() {
+        return Err(format!("Executable missing at {exe}"));
+    }
+
+    let ext = exe_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let work_dir = exe_path
+        .parent()
+        .unwrap_or_else(|| Path::new(&item.install_path));
+
+    if cfg!(target_os = "windows") && ext == "msi" {
+        Command::new("msiexec")
+            .args(["/i", exe])
+            .current_dir(work_dir)
+            .spawn()
+            .map_err(|e| format!("Failed to start MSI installer: {e}"))?;
+        return Ok(());
+    }
+
+    if cfg!(target_os = "windows") && (ext == "bat" || ext == "cmd") {
+        Command::new("cmd")
+            .args(["/C", exe])
+            .current_dir(work_dir)
+            .spawn()
+            .map_err(|e| format!("Failed to start script: {e}"))?;
+        return Ok(());
+    }
+
+    match Command::new(exe_path).current_dir(work_dir).spawn() {
+        Ok(_) => Ok(()),
+        Err(e) if cfg!(target_os = "windows") && e.raw_os_error() == Some(740) => {
+            // UAC elevation required (common for PC game setups / older titles)
+            let ps_exe = exe.replace('\'', "''");
+            let ps_dir = work_dir.to_string_lossy().replace('\'', "''");
+            Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-Command",
+                    &format!("Start-Process -FilePath '{ps_exe}' -WorkingDirectory '{ps_dir}' -Verb RunAs"),
+                ])
+                .spawn()
+                .map_err(|pe| format!("Failed to launch with elevation: {pe}"))?;
+            Ok(())
+        }
+        Err(e) => Err(format!("Failed to start game: {e}")),
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppUpdateInfo {
+    current_version: String,
+    latest_version: String,
+    update_available: bool,
+    download_url: Option<String>,
+    release_url: Option<String>,
+}
+
+fn parse_semver_tuple(v: &str) -> (u64, u64, u64) {
+    let clean = v.trim().trim_start_matches('v');
+    let mut parts = clean.split('.').map(|p| p.parse::<u64>().unwrap_or(0));
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
+#[tauri::command]
+async fn check_app_update() -> Result<AppUpdateInfo, String> {
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    let client = reqwest::Client::new();
+    let resp = client
+        .get("https://api.github.com/repos/rakkio/hextapp-launcher/releases/latest")
+        .header("User-Agent", "hextapp-launcher")
+        .send()
+        .await;
+
+    let Ok(r) = resp else {
+        return Ok(AppUpdateInfo {
+            current_version: current.clone(),
+            latest_version: current,
+            update_available: false,
+            download_url: None,
+            release_url: None,
+        });
+    };
+    if !r.status().is_success() {
+        return Ok(AppUpdateInfo {
+            current_version: current.clone(),
+            latest_version: current,
+            update_available: false,
+            download_url: None,
+            release_url: None,
+        });
+    }
+
+    let json: serde_json::Value = r.json().await.map_err(|e| e.to_string())?;
+    let tag = json
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&current)
+        .trim_start_matches('v')
+        .to_string();
+    let release_url = json
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let download_url = json
+        .get("assets")
+        .and_then(|a| a.as_array())
+        .and_then(|arr| {
+            arr.iter().find_map(|asset| {
+                let name = asset.get("name")?.as_str()?.to_ascii_lowercase();
+                if name.ends_with(".exe") || name.ends_with(".msi") {
+                    asset
+                        .get("browser_download_url")
+                        .and_then(|u| u.as_str())
+                        .map(|s| s.to_string())
+                } else {
+                    None
+                }
+            })
+        });
+
+    let update_available = parse_semver_tuple(&tag) > parse_semver_tuple(&current);
+    Ok(AppUpdateInfo {
+        current_version: current,
+        latest_version: tag,
+        update_available,
+        download_url,
+        release_url,
+    })
+}
+
+#[tauri::command]
+async fn install_app_update(download_url: String) -> Result<(), String> {
+    let client = reqwest::Client::new();
+    let resp = client
+        .get(&download_url)
+        .header("User-Agent", "hextapp-launcher")
+        .send()
+        .await
+        .map_err(|e| format!("Failed downloading update: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Update download HTTP {}", resp.status()));
+    }
+    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    let ext = if download_url.to_ascii_lowercase().ends_with(".msi") {
+        "msi"
+    } else {
+        "exe"
+    };
+    let tmp = std::env::temp_dir().join(format!("hextapp-launcher-update.{ext}"));
+    fs::write(&tmp, &bytes).map_err(|e| format!("Failed writing update installer: {e}"))?;
+
+    if cfg!(target_os = "windows") {
+        let tmp_str = tmp.to_string_lossy().to_string();
+        if ext == "msi" {
+            Command::new("msiexec").args(["/i", &tmp_str]).spawn().map_err(|e| e.to_string())?;
+        } else {
+            Command::new(&tmp).spawn().map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn cancel_download(state: State<'_, AppState>, task_id: String) -> Result<(), String> {
+    if let Some(flag) = state.cancellations.lock().unwrap().get(&task_id) {
+        flag.store(true, Ordering::SeqCst);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn download_and_install_item(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    slug: String,
+    title: String,
+    cover_url: Option<String>,
+    download_url: String,
+    item_type: String,
+    console_slug: Option<String>,
+) -> Result<LibraryItem, String> {
+    let task_id = Uuid::new_v4().to_string();
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    state
+        .cancellations
+        .lock()
+        .unwrap()
+        .insert(task_id.clone(), Arc::clone(&cancel_flag));
+
+    let settings = state.settings.lock().unwrap().clone();
+    let games_root = PathBuf::from(&settings.games_dir);
+    let downloads_dir = games_root.join(".downloads");
+    let install_dir = games_root.join(&slug);
+    fs::create_dir_all(&downloads_dir).map_err(|e| e.to_string())?;
+
+    let filename = download_url
+        .split('?')
+        .next()
+        .and_then(|s| s.rsplit('/').next())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("package.nx6r")
+        .to_string();
+    let mut archive_path = downloads_dir.join(&filename);
+
+    let is_web_host = {
+        let lower = download_url.to_ascii_lowercase();
+        lower.contains("gofile.io/d/") || lower.contains("mediafire.com/")
+    };
+
+    let effective_url = if download_url.starts_with("http://") {
+        format!("https://api.hextapp.com/api/download/{id}")
+    } else {
+        download_url.clone()
+    };
+
+    let dl_res = if is_web_host {
+        download_via_webview(
+            &app,
+            &task_id,
+            &id,
+            &slug,
+            &download_url,
+            &downloads_dir,
+            Arc::clone(&cancel_flag),
+        )
+        .await
+        .map(|p| {
+            archive_path = p;
+        })
+    } else {
+        match download_file(
+            &app,
+            &task_id,
+            &id,
+            &effective_url,
+            &archive_path,
+            Arc::clone(&cancel_flag),
+        )
+        .await
+        {
+            Ok(()) => Ok(()),
+            Err(err) if err.contains("WEB_PAGE_FALLBACK") => download_via_webview(
+                &app,
+                &task_id,
+                &id,
+                &slug,
+                &download_url,
+                &downloads_dir,
+                Arc::clone(&cancel_flag),
+            )
+            .await
+            .map(|p| {
+                archive_path = p;
+            }),
+            Err(err) => Err(err),
+        }
+    };
+
+    if let Err(err) = dl_res {
+        state.cancellations.lock().unwrap().remove(&task_id);
+        let stage = if cancel_flag.load(Ordering::SeqCst) {
+            "cancelled"
+        } else {
+            "error"
+        };
+        emit_progress(
+            &app,
+            DownloadProgress {
+                task_id: task_id.clone(),
+                item_id: id.clone(),
+                stage: stage.into(),
+                progress: 0.0,
+                downloaded_bytes: 0,
+                total_bytes: 0,
+                message: err.clone(),
+            },
+        );
+        return Err(err);
+    }
+
+    let expected_bytes = nexus_extractor::expected_uncompressed_bytes(&archive_path);
+    let actual_name = archive_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&filename)
+        .to_string();
+    emit_progress(
+        &app,
+        DownloadProgress {
+            task_id: task_id.clone(),
+            item_id: id.clone(),
+            stage: "extracting".into(),
+            progress: 0.0,
+            downloaded_bytes: 0,
+            total_bytes: expected_bytes,
+            message: format!("Extracting {actual_name} with NexusCompress..."),
+        },
+    );
+
+    let archive_clone = archive_path.clone();
+    let install_clone = install_dir.clone();
+    let mut extract_handle = tauri::async_runtime::spawn_blocking(move || {
+        nexus_extractor::extract_archive(&archive_clone, &install_clone)
+    });
+
+    // Poll actual extracted bytes on disk every 250ms for real extraction progress.
+    let mut ticker = tokio::time::interval(std::time::Duration::from_millis(250));
+    let extract_res = loop {
+        tokio::select! {
+            res = &mut extract_handle => {
+                break res.map_err(|e| format!("Extraction task panicked: {e}"))?;
+            }
+            _ = ticker.tick() => {
+                let current_bytes = nexus_extractor::dir_size_bytes(&install_dir);
+                let pct = if expected_bytes > 0 {
+                    ((current_bytes as f64 / expected_bytes as f64) * 100.0).min(99.0)
+                } else {
+                    0.0
+                };
+                let mb_done = current_bytes as f64 / (1024.0 * 1024.0);
+                let mb_total = expected_bytes as f64 / (1024.0 * 1024.0);
+                let msg = if expected_bytes > 0 {
+                    format!("Extracting {actual_name}: {pct:.1}% ({mb_done:.1} / {mb_total:.1} MB)")
+                } else {
+                    format!("Extracting {actual_name}: {mb_done:.1} MB")
+                };
+                emit_progress(
+                    &app,
+                    DownloadProgress {
+                        task_id: task_id.clone(),
+                        item_id: id.clone(),
+                        stage: "extracting".into(),
+                        progress: pct,
+                        downloaded_bytes: current_bytes,
+                        total_bytes: expected_bytes,
+                        message: msg,
+                    },
+                );
+            }
+        }
+    };
+
+    if let Err(err) = extract_res {
+        emit_progress(
+            &app,
+            DownloadProgress {
+                task_id: task_id.clone(),
+                item_id: id.clone(),
+                stage: "error".into(),
+                progress: 0.0,
+                downloaded_bytes: 0,
+                total_bytes: 0,
+                message: err.clone(),
+            },
+        );
+        return Err(err);
+    }
+
+    if settings.delete_archive_after_extract {
+        let _ = fs::remove_file(&archive_path);
+    }
+
+    let (exe_path, is_installer, status) = if item_type == "android" {
+        let apk = detector::find_rom_file(&install_dir, &[".apk".to_string()])
+            .map(|p| p.to_string_lossy().to_string());
+        (apk, false, "installed".to_string())
+    } else if item_type == "retro" {
+        let reg = emulators::load_registry()?;
+        let rom = console_slug
+            .as_deref()
+            .and_then(|c| reg.systems.get(c))
+            .and_then(|sys| detector::find_rom_file(&install_dir, &sys.extensions))
+            .map(|p| p.to_string_lossy().to_string());
+        (rom, false, "installed".to_string())
+    } else {
+        let candidates = detector::scan_pc_executables(&install_dir);
+        if candidates.len() == 1 {
+            (
+                Some(candidates[0].path.clone()),
+                candidates[0].is_installer,
+                "installed".to_string(),
+            )
+        } else if let Some(first) = candidates.first() {
+            // Auto-pick primary candidate, UI can still offer switcher if >1.
+            (
+                Some(first.path.clone()),
+                first.is_installer,
+                if candidates.len() > 1 {
+                    "needs_exe_selection".to_string()
+                } else {
+                    "installed".to_string()
+                },
+            )
+        } else {
+            (None, false, "needs_exe_selection".to_string())
+        }
+    };
+
+    let item = LibraryItem {
+        id: id.clone(),
+        slug,
+        title,
+        cover_url,
+        item_type,
+        console_slug,
+        install_path: install_dir.to_string_lossy().to_string(),
+        executable_path: exe_path,
+        is_installer,
+        status,
+        installed_at: format!("{:?}", std::time::SystemTime::now()),
+    };
+
+    {
+        let mut lib = state.library.lock().unwrap();
+        lib.retain(|x| x.id != item.id);
+        lib.insert(0, item.clone());
+        save_json(&state.data_dir.join("library.json"), &*lib)?;
+    }
+
+    state.cancellations.lock().unwrap().remove(&task_id);
+    emit_progress(
+        &app,
+        DownloadProgress {
+            task_id,
+            item_id: id,
+            stage: "done".into(),
+            progress: 100.0,
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            message: "Ready to play!".into(),
+        },
+    );
+
+    Ok(item)
+}
+
+#[tauri::command]
+async fn install_emulator(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    emulator_id: String,
+) -> Result<(), String> {
+    let reg = emulators::load_registry()?;
+    let emu = reg
+        .emulators
+        .get(&emulator_id)
+        .ok_or_else(|| format!("Unknown emulator: {emulator_id}"))?;
+    let target = emu
+        .desktop
+        .get(emulators::current_os_key())
+        .ok_or_else(|| format!("{} has no package for this OS", emu.name))?;
+
+    let emu_root = PathBuf::from(&state.settings.lock().unwrap().emulators_dir);
+    let dest_dir = emulators::emulator_install_dir(&emu_root, &emulator_id);
+    let tmp_dir = emu_root.join(".downloads");
+    fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
+
+    let archive_path = tmp_dir.join(format!("{emulator_id}.{}", target.archive_type));
+    let task_id = Uuid::new_v4().to_string();
+
+    let dummy_cancel = Arc::new(AtomicBool::new(false));
+    download_file(&app, &task_id, &emulator_id, &target.download_url, &archive_path, dummy_cancel).await?;
+
+    emit_progress(
+        &app,
+        DownloadProgress {
+            task_id: task_id.clone(),
+            item_id: emulator_id.clone(),
+            stage: "extracting".into(),
+            progress: 100.0,
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            message: format!("Installing {}...", emu.name),
+        },
+    );
+
+    let archive_clone = archive_path.clone();
+    let dest_clone = dest_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        nexus_extractor::extract_archive(&archive_clone, &dest_clone)
+    })
+    .await
+    .map_err(|e| format!("Emulator extraction panicked: {e}"))??;
+
+    let _ = fs::remove_file(&archive_path);
+
+    emit_progress(
+        &app,
+        DownloadProgress {
+            task_id,
+            item_id: emulator_id,
+            stage: "done".into(),
+            progress: 100.0,
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            message: format!("{} installed", emu.name),
+        },
+    );
+
+    Ok(())
+}
+
+#[tauri::command]
+fn import_bios_file(state: State<'_, AppState>, source_path: String) -> Result<String, String> {
+    let src = Path::new(&source_path);
+    let name = src
+        .file_name()
+        .ok_or_else(|| "Invalid BIOS file path".to_string())?;
+    let emu_root = PathBuf::from(&state.settings.lock().unwrap().emulators_dir);
+    let bios_root = emulators::bios_dir(&emu_root);
+    fs::create_dir_all(&bios_root).map_err(|e| e.to_string())?;
+    let dest = bios_root.join(name);
+    fs::copy(src, &dest).map_err(|e| format!("Failed to copy BIOS: {e}"))?;
+    Ok(dest.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn remove_library_item(
+    state: State<'_, AppState>,
+    item_id: String,
+    delete_files: bool,
+) -> Result<(), String> {
+    let mut lib = state.library.lock().unwrap();
+    if let Some(pos) = lib.iter().position(|i| i.id == item_id) {
+        let removed = lib.remove(pos);
+        if delete_files {
+            let _ = fs::remove_dir_all(&removed.install_path);
+        }
+        save_json(&state.data_dir.join("library.json"), &*lib)?;
+    }
+    Ok(())
+}
+
+async fn download_via_webview(
+    app: &AppHandle,
+    task_id: &str,
+    item_id: &str,
+    slug: &str,
+    url: &str,
+    downloads_dir: &Path,
+    cancel_flag: Arc<AtomicBool>,
+) -> Result<PathBuf, String> {
+    use tauri::webview::DownloadEvent;
+    use tauri::{WebviewUrl, WebviewWindowBuilder, WindowEvent};
+
+    let parsed = url
+        .parse::<reqwest::Url>()
+        .map_err(|e| format!("Invalid external URL: {e}"))?;
+
+    emit_progress(
+        app,
+        DownloadProgress {
+            task_id: task_id.to_string(),
+            item_id: item_id.to_string(),
+            stage: "downloading".into(),
+            progress: 0.0,
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            message: "Opening download page — click Download in the popup window...".into(),
+        },
+    );
+
+    let (tx, mut rx) = tokio::sync::oneshot::channel::<Result<PathBuf, String>>();
+    let tx_dl = Arc::new(Mutex::new(Some(tx)));
+    let tx_close = Arc::clone(&tx_dl);
+    let requested_path: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+    let requested_path_fin = Arc::clone(&requested_path);
+    let requested_path_poll = Arc::clone(&requested_path);
+    let requested_path_close = Arc::clone(&requested_path);
+    let dl_started = Arc::new(AtomicBool::new(false));
+    let dl_started_poll = Arc::clone(&dl_started);
+
+    let dest_dir = downloads_dir.join(slug);
+    let _ = fs::create_dir_all(&dest_dir);
+    let dest_dir_poll = dest_dir.clone();
+    let dest_dir_close = dest_dir.clone();
+    let app_clone = app.clone();
+    let task_clone = task_id.to_string();
+    let item_clone = item_id.to_string();
+    let win_label = format!("ext-dl-{}", Uuid::new_v4().simple());
+
+    let window = WebviewWindowBuilder::new(app, &win_label, WebviewUrl::External(parsed))
+        .title("Hextapp — Descarga Externa (Gofile / Mirror)")
+        .inner_size(1040.0, 720.0)
+        .center()
+        .on_download(move |webview, event| match event {
+            DownloadEvent::Requested { url: _, destination } => {
+                let file_name = destination
+                    .file_name()
+                    .map(|n| n.to_os_string())
+                    .unwrap_or_else(|| "download.nx6r".into());
+                let final_dest = dest_dir.join(file_name);
+                *destination = final_dest.clone();
+                *requested_path.lock().unwrap() = Some(final_dest);
+                dl_started.store(true, Ordering::SeqCst);
+                emit_progress(
+                    &app_clone,
+                    DownloadProgress {
+                        task_id: task_clone.clone(),
+                        item_id: item_clone.clone(),
+                        stage: "downloading".into(),
+                        progress: 10.0,
+                        downloaded_bytes: 0,
+                        total_bytes: 0,
+                        message: "Downloading from Gofile / Mirror...".into(),
+                    },
+                );
+                true
+            }
+            DownloadEvent::Finished {
+                url: _,
+                path,
+                success,
+            } => {
+                let resolved_path = path.or_else(|| requested_path_fin.lock().unwrap().clone());
+                if let Some(sender) = tx_dl.lock().unwrap().take() {
+                    if success {
+                        if let Some(p) = resolved_path {
+                            let _ = sender.send(Ok(p));
+                        } else {
+                            let _ = sender.send(Err("External download path missing".into()));
+                        }
+                    } else {
+                        let _ = sender.send(Err("External download failed or was cancelled".into()));
+                    }
+                }
+                let _ = webview.close();
+                true
+            }
+            _ => true,
+        })
+        .build()
+        .map_err(|e| format!("Failed to open download window: {e}"))?;
+
+    let win_for_close = window.clone();
+    window.on_window_event(move |event| {
+        if matches!(event, WindowEvent::Destroyed) {
+            if let Some(sender) = tx_close.lock().unwrap().take() {
+                let has_temp = fs::read_dir(&dest_dir_close)
+                    .ok()
+                    .map(|rd| {
+                        rd.flatten().any(|e| {
+                            let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+                            n.ends_with(".crdownload") || n.ends_with(".tmp") || n.ends_with(".part")
+                        })
+                    })
+                    .unwrap_or(false);
+                let completed = if !has_temp {
+                    requested_path_close.lock().unwrap().clone().filter(|p| {
+                        p.exists() && fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false)
+                    })
+                } else {
+                    None
+                };
+                if let Some(p) = completed {
+                    let _ = sender.send(Ok(p));
+                } else {
+                    let _ = sender.send(Err("Download window closed before finishing".into()));
+                }
+            }
+        }
+    });
+
+    let mut ticker = tokio::time::interval(std::time::Duration::from_millis(300));
+    let mut last_bytes = 0u64;
+    let mut stable_ticks = 0u32;
+
+    loop {
+        tokio::select! {
+            res = &mut rx => {
+                return res.map_err(|_| "Download channel closed unexpectedly".to_string())?;
+            }
+            _ = ticker.tick() => {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    let _ = win_for_close.close();
+                    return Err("Download cancelled by user".to_string());
+                }
+                let bytes = nexus_extractor::dir_size_bytes(&dest_dir_poll);
+                if bytes > 0 {
+                    let mb = bytes as f64 / (1024.0 * 1024.0);
+                    emit_progress(
+                        app,
+                        DownloadProgress {
+                            task_id: task_id.to_string(),
+                            item_id: item_id.to_string(),
+                            stage: "downloading".into(),
+                            progress: if stable_ticks > 0 { 95.0 } else { 50.0 },
+                            downloaded_bytes: bytes,
+                            total_bytes: 0,
+                            message: format!("Downloading from mirror: {mb:.1} MB"),
+                        },
+                    );
+                }
+
+                // Fallback if WebView2 completes writing to disk without firing DownloadEvent::Finished.
+                if dl_started_poll.load(Ordering::SeqCst) && bytes > 0 {
+                    let has_temp = fs::read_dir(&dest_dir_poll)
+                        .ok()
+                        .map(|rd| {
+                            rd.flatten().any(|e| {
+                                let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+                                n.ends_with(".crdownload") || n.ends_with(".tmp") || n.ends_with(".part")
+                            })
+                        })
+                        .unwrap_or(false);
+
+                    if !has_temp && bytes == last_bytes {
+                        stable_ticks += 1;
+                        if stable_ticks >= 2 {
+                            if let Some(p) = requested_path_poll.lock().unwrap().clone() {
+                                if p.exists() && File::open(&p).is_ok() {
+                                    let _ = win_for_close.close();
+                                    return Ok(p);
+                                }
+                            }
+                        }
+                    } else {
+                        stable_ticks = 0;
+                        last_bytes = bytes;
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn download_file(
+    app: &AppHandle,
+    task_id: &str,
+    item_id: &str,
+    url: &str,
+    dest: &Path,
+    cancel_flag: Arc<AtomicBool>,
+) -> Result<(), String> {
+    let client = reqwest::Client::new();
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("Download request failed: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("HTTP error {} downloading {url}", resp.status()));
+    }
+
+    if let Some(ct) = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
+        let lower = ct.to_ascii_lowercase();
+        if lower.contains("text/html") || lower.contains("application/json") || lower.contains("application/xml") {
+            return Err(format!("WEB_PAGE_FALLBACK: {ct}"));
+        }
+    }
+
+    let total = resp.content_length().unwrap_or(0);
+    let mut file = File::create(dest).map_err(|e| format!("Create file failed: {e}"))?;
+    let mut stream = resp.bytes_stream();
+    let mut downloaded = 0u64;
+    let mut last_emit = 0u64;
+    let started = std::time::Instant::now();
+
+    while let Some(chunk) = stream.next().await {
+        if cancel_flag.load(Ordering::SeqCst) {
+            drop(file);
+            let _ = fs::remove_file(dest);
+            return Err("Download cancelled by user".to_string());
+        }
+        let bytes = chunk.map_err(|e| format!("Stream read error: {e}"))?;
+        file.write_all(&bytes)
+            .map_err(|e| format!("Write error: {e}"))?;
+        downloaded += bytes.len() as u64;
+
+        if downloaded - last_emit >= 256 * 1024 || (total > 0 && downloaded == total) {
+            last_emit = downloaded;
+            let pct = if total > 0 {
+                (downloaded as f64 / total as f64) * 100.0
+            } else {
+                0.0
+            };
+            let elapsed = started.elapsed().as_secs_f64().max(0.05);
+            let mb_done = downloaded as f64 / (1024.0 * 1024.0);
+            let mb_total = total as f64 / (1024.0 * 1024.0);
+            let speed_mb = mb_done / elapsed;
+            let msg = if total > 0 {
+                format!("Downloading: {pct:.1}% ({mb_done:.1} / {mb_total:.1} MB • {speed_mb:.1} MB/s)")
+            } else {
+                format!("Downloading: {mb_done:.1} MB ({speed_mb:.1} MB/s)")
+            };
+            emit_progress(
+                app,
+                DownloadProgress {
+                    task_id: task_id.to_string(),
+                    item_id: item_id.to_string(),
+                    stage: "downloading".into(),
+                    progress: pct,
+                    downloaded_bytes: downloaded,
+                    total_bytes: total,
+                    message: msg,
+                },
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_deep_link::init())
+        .setup(|app| {
+            let data_dir = app
+                .path()
+                .app_data_dir()
+                .unwrap_or_else(|_| PathBuf::from("./data"));
+            let settings: LauncherSettings =
+                load_json(&data_dir.join("settings.json")).unwrap_or_else(default_settings);
+            let library: Vec<LibraryItem> =
+                load_json(&data_dir.join("library.json")).unwrap_or_default();
+            let session: Option<AuthSession> = load_json(&data_dir.join("auth_session.json"));
+
+            app.manage(AppState {
+                data_dir,
+                library: Mutex::new(library),
+                settings: Mutex::new(settings),
+                cancellations: Mutex::new(HashMap::new()),
+                auth_token: Mutex::new(session.map(|s| s.token)),
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            graphql_query,
+            auth_login,
+            auth_register,
+            auth_me,
+            auth_logout,
+            check_app_update,
+            install_app_update,
+            get_settings,
+            save_settings,
+            get_library,
+            get_emulators,
+            get_android_container_status,
+            start_android_container,
+            stop_android_container,
+            embed_android_window,
+            set_android_window_visible,
+            send_android_key,
+            get_registry_json,
+            scan_executables,
+            set_item_executable,
+            launch_game,
+            download_and_install_item,
+            cancel_download,
+            install_emulator,
+            import_bios_file,
+            remove_library_item,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Hextapp Launcher");
+}
