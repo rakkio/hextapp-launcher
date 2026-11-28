@@ -30,6 +30,18 @@ pub struct AndroidContainerStatus {
     pub bluestacks_found: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AvdEngineConfig {
+    pub avd_name: String,
+    pub cores: u32,
+    pub ram_mb: u32,
+    pub heap_mb: u32,
+    pub width: u32,
+    pub height: u32,
+    pub gpu_mode: String,
+}
+
 fn sdk_root() -> Option<PathBuf> {
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         let p = PathBuf::from(local).join("Android").join("Sdk");
@@ -539,6 +551,214 @@ pub async fn install_and_launch_apk(
     }
 
     Ok(())
+}
+
+fn avd_config_ini_path(avd_name: &str) -> Option<PathBuf> {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
+    Some(
+        PathBuf::from(home)
+            .join(".android")
+            .join("avd")
+            .join(format!("{avd_name}.avd"))
+            .join("config.ini"),
+    )
+}
+
+pub fn get_avd_config(avd_name: &str) -> Result<AvdEngineConfig, String> {
+    let ini = avd_config_ini_path(avd_name)
+        .ok_or_else(|| "Could not resolve .android/avd path".to_string())?;
+    let content = std::fs::read_to_string(&ini)
+        .map_err(|e| format!("Failed reading {}: {e}", ini.display()))?;
+
+    let mut cores = 4u32;
+    let mut ram_mb = 4096u32;
+    let mut heap_mb = 576u32;
+    let mut width = 1280u32;
+    let mut height = 720u32;
+    let mut gpu_mode = "host".to_string();
+
+    for line in content.lines() {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let key = k.trim();
+        let val = v.trim();
+        match key {
+            "hw.cpu.ncore" => {
+                if let Ok(n) = val.parse::<u32>() { cores = n; }
+            }
+            "hw.ramSize" => {
+                let clean = val.trim_end_matches(|c: char| !c.is_ascii_digit());
+                if let Ok(n) = clean.parse::<u32>() {
+                    ram_mb = if val.ends_with('G') { n * 1024 } else { n };
+                }
+            }
+            "vm.heapSize" => {
+                let clean = val.trim_end_matches(|c: char| !c.is_ascii_digit());
+                if let Ok(n) = clean.parse::<u32>() { heap_mb = n; }
+            }
+            "hw.lcd.width" => {
+                if let Ok(n) = val.parse::<u32>() { width = n; }
+            }
+            "hw.lcd.height" => {
+                if let Ok(n) = val.parse::<u32>() { height = n; }
+            }
+            "hw.gpu.mode" => {
+                if !val.is_empty() { gpu_mode = val.to_string(); }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(AvdEngineConfig {
+        avd_name: avd_name.to_string(),
+        cores,
+        ram_mb,
+        heap_mb,
+        width,
+        height,
+        gpu_mode,
+    })
+}
+
+pub fn save_avd_config(cfg: &AvdEngineConfig) -> Result<(), String> {
+    let ini = avd_config_ini_path(&cfg.avd_name)
+        .ok_or_else(|| "Could not resolve .android/avd path".to_string())?;
+    let content = std::fs::read_to_string(&ini).unwrap_or_default();
+    let managed_keys = [
+        "hw.cpu.ncore",
+        "hw.ramSize",
+        "vm.heapSize",
+        "hw.lcd.width",
+        "hw.lcd.height",
+        "hw.gpu.enabled",
+        "hw.gpu.mode",
+        "fastboot.forceFastBoot",
+    ];
+    let mut lines: Vec<String> = content
+        .lines()
+        .filter(|l| {
+            let k = l.split_once('=').map(|(a, _)| a.trim()).unwrap_or("");
+            !managed_keys.contains(&k)
+        })
+        .map(|s| s.to_string())
+        .collect();
+
+    lines.push(format!("hw.cpu.ncore={}", cfg.cores.clamp(1, 16)));
+    lines.push(format!("hw.ramSize={}", cfg.ram_mb.clamp(1024, 16384)));
+    lines.push(format!("vm.heapSize={}", cfg.heap_mb.clamp(128, 1024)));
+    lines.push(format!("hw.lcd.width={}", cfg.width.clamp(640, 3840)));
+    lines.push(format!("hw.lcd.height={}", cfg.height.clamp(480, 2160)));
+    lines.push("hw.gpu.enabled=yes".to_string());
+    lines.push(format!("hw.gpu.mode={}", cfg.gpu_mode));
+    lines.push("fastboot.forceFastBoot=yes".to_string());
+
+    std::fs::write(&ini, lines.join("\n") + "\n")
+        .map_err(|e| format!("Failed saving {}: {e}", ini.display()))
+}
+
+fn find_cmdline_tool(name: &str) -> Option<PathBuf> {
+    let sdk = sdk_root()?;
+    let candidates = [
+        sdk.join("cmdline-tools").join("latest").join("bin").join(name),
+        sdk.join("cmdline-tools").join("bin").join(name),
+    ];
+    candidates.into_iter().find(|p| p.exists())
+}
+
+pub async fn create_android_instance(
+    name: String,
+    api_level: String,
+    tag: String,
+    abi: String,
+    cores: u32,
+    ram_mb: u32,
+    width: u32,
+    height: u32,
+) -> Result<String, String> {
+    let sdk_pkg = format!("system-images;{api_level};{tag};{abi}");
+    let sdkmanager = find_cmdline_tool(if cfg!(target_os = "windows") {
+        "sdkmanager.bat"
+    } else {
+        "sdkmanager"
+    })
+    .ok_or_else(|| "sdkmanager not found in Android SDK cmdline-tools".to_string())?;
+    let avdmanager = find_cmdline_tool(if cfg!(target_os = "windows") {
+        "avdmanager.bat"
+    } else {
+        "avdmanager"
+    })
+    .ok_or_else(|| "avdmanager not found in Android SDK cmdline-tools".to_string())?;
+
+    let sdk_pkg_clone = sdk_pkg.clone();
+    let name_clone = name.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        // 1. Install system image if missing (auto-accepting licenses)
+        let install_out = if cfg!(target_os = "windows") {
+            let mut c = cmd_hidden("cmd");
+            c.args([
+                "/C",
+                &format!(
+                    "echo y | \"{}\" \"{}\"",
+                    sdkmanager.to_string_lossy(),
+                    sdk_pkg_clone
+                ),
+            ]);
+            c.output()
+        } else {
+            cmd_hidden(&sdkmanager).args([&sdk_pkg_clone]).output()
+        }
+        .map_err(|e| format!("Failed running sdkmanager: {e}"))?;
+
+        if !install_out.status.success() {
+            return Err(format!(
+                "sdkmanager failed: {}",
+                String::from_utf8_lossy(&install_out.stderr)
+            ));
+        }
+
+        // 2. Create AVD
+        let create_out = if cfg!(target_os = "windows") {
+            let mut c = cmd_hidden("cmd");
+            c.args([
+                "/C",
+                &format!(
+                    "echo no | \"{}\" create avd -f -n \"{}\" -k \"{}\"",
+                    avdmanager.to_string_lossy(),
+                    name_clone,
+                    sdk_pkg_clone
+                ),
+            ]);
+            c.output()
+        } else {
+            cmd_hidden(&avdmanager)
+                .args(["create", "avd", "-f", "-n", &name_clone, "-k", &sdk_pkg_clone])
+                .output()
+        }
+        .map_err(|e| format!("Failed running avdmanager: {e}"))?;
+
+        if !create_out.status.success() {
+            return Err(format!(
+                "avdmanager failed: {}",
+                String::from_utf8_lossy(&create_out.stderr)
+            ));
+        }
+
+        // 3. Apply BlueStacks-like gaming config
+        let cfg = AvdEngineConfig {
+            avd_name: name_clone,
+            cores,
+            ram_mb,
+            heap_mb: 576,
+            width,
+            height,
+            gpu_mode: "host".to_string(),
+        };
+        save_avd_config(&cfg)?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Create AVD task panicked: {e}"))??;
+
+    Ok(name)
 }
 
 #[cfg(test)]

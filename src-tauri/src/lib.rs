@@ -287,6 +287,30 @@ fn stop_android_container(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn get_android_avd_config(avd_name: String) -> Result<android_container::AvdEngineConfig, String> {
+    android_container::get_avd_config(&avd_name)
+}
+
+#[tauri::command]
+fn save_android_avd_config(config: android_container::AvdEngineConfig) -> Result<(), String> {
+    android_container::save_avd_config(&config)
+}
+
+#[tauri::command]
+async fn create_android_instance(
+    name: String,
+    api_level: String,
+    tag: String,
+    abi: String,
+    cores: u32,
+    ram_mb: u32,
+    width: u32,
+    height: u32,
+) -> Result<String, String> {
+    android_container::create_android_instance(name, api_level, tag, abi, cores, ram_mb, width, height).await
+}
+
+#[tauri::command]
 async fn embed_android_window() -> Result<bool, String> {
     Ok(false)
 }
@@ -1203,6 +1227,9 @@ pub fn run() {
             get_android_container_status,
             start_android_container,
             stop_android_container,
+            get_android_avd_config,
+            save_android_avd_config,
+            create_android_instance,
             embed_android_window,
             set_android_window_visible,
             send_android_key,
