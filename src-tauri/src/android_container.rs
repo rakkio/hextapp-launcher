@@ -307,6 +307,13 @@ pub fn get_status(emulators_dir: &Path) -> AndroidContainerStatus {
 }
 
 pub fn start_container(avd_name: Option<String>) -> Result<String, String> {
+    start_container_with_mode(avd_name, false)
+}
+
+pub fn start_container_with_mode(
+    avd_name: Option<String>,
+    minimized: bool,
+) -> Result<String, String> {
     let emu = find_emulator_bin().ok_or_else(|| {
         "Android Emulator (AVD) not found in %LOCALAPPDATA%\\Android\\Sdk\\emulator".to_string()
     })?;
@@ -321,25 +328,109 @@ pub fn start_container(avd_name: Option<String>) -> Result<String, String> {
         .or_else(|| avds.into_iter().next())
         .ok_or_else(|| "No Android Virtual Device (AVD) found. Create one in Android Studio.".to_string())?;
 
-    // Direct GPU-accelerated native window (no scrcpy encoding lag, no phone skin, no boot anim).
-    cmd_hidden(&emu)
-        .args([
-            "-avd",
-            &target,
-            "-no-skin",
-            "-no-boot-anim",
-            "-no-metrics",
-            "-gpu",
-            "host",
-            "-netdelay",
-            "none",
-            "-netspeed",
-            "full",
-        ])
-        .spawn()
-        .map_err(|e| format!("Failed to start Android OS '{target}': {e}"))?;
+    let args = [
+        "-avd",
+        &target,
+        "-no-skin",
+        "-no-boot-anim",
+        "-no-metrics",
+        "-gpu",
+        "host",
+        "-netdelay",
+        "none",
+        "-netspeed",
+        "full",
+    ];
+
+    if cfg!(target_os = "windows") && minimized {
+        let exe_str = emu.to_string_lossy().replace('\'', "''");
+        let arg_list = args
+            .iter()
+            .map(|a| format!("'{}'", a.replace('\'', "''")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        cmd_hidden("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                &format!("Start-Process -FilePath '{exe_str}' -ArgumentList @({arg_list}) -WindowStyle Minimized"),
+            ])
+            .spawn()
+            .map_err(|e| format!("Failed to pre-warm Android OS '{target}': {e}"))?;
+    } else {
+        // Direct GPU-accelerated native window (no scrcpy encoding lag, no phone skin, no boot anim).
+        cmd_hidden(&emu)
+            .args(args)
+            .spawn()
+            .map_err(|e| format!("Failed to start Android OS '{target}': {e}"))?;
+    }
 
     Ok(target)
+}
+
+#[cfg(target_os = "windows")]
+pub fn focus_android_window() {
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextW, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
+
+    unsafe extern "system" fn cb(hwnd: HWND, _lparam: LPARAM) -> BOOL {
+        let mut buf = [0u16; 256];
+        let len = GetWindowTextW(hwnd, &mut buf);
+        if len > 0 {
+            let title = String::from_utf16_lossy(&buf[..len as usize]);
+            if title.contains("Android Emulator") && (title.contains("Hextapp") || IsWindowVisible(hwnd).as_bool()) {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
+    }
+
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(0));
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn focus_android_window() {}
+
+pub fn prewarm_container_if_needed(emulators_dir: &Path) {
+    let Some(adb) = find_adb(emulators_dir) else {
+        return;
+    };
+    if !list_running_devices(&adb).is_empty() {
+        return;
+    }
+    let _ = start_container_with_mode(None, true);
+}
+
+/// Pre-aligns, signs, and (if the Android container is already awake) pre-installs the APK
+/// immediately after download so clicking Play is instantaneous.
+pub fn prepare_apk_after_download(data_dir: &Path, emulators_dir: &Path, apk_path: &Path) {
+    if sign_apk_if_needed(data_dir, apk_path).is_err() {
+        return;
+    }
+    let Some(adb) = find_adb(emulators_dir) else {
+        return;
+    };
+    if list_running_devices(&adb).is_empty() {
+        return;
+    }
+    if let Some(info) = inspect_apk_badging(apk_path) {
+        let dev_abis = device_abi_list(&adb);
+        if check_abi_compatibility(&info.native_abis, &dev_abis).is_err() {
+            return;
+        }
+        if is_package_version_installed(&adb, &info.package_name, info.version_code.as_deref()) {
+            return;
+        }
+    }
+    let _ = cmd_hidden(&adb)
+        .args(["install", "-r", &apk_path.to_string_lossy()])
+        .output();
 }
 
 pub fn stop_container(emulators_dir: &Path) -> Result<(), String> {
@@ -509,6 +600,7 @@ pub async fn install_and_launch_apk(
         check_abi_compatibility(&info.native_abis, &dev_abis)?;
 
         if is_package_version_installed(&adb, &info.package_name, info.version_code.as_deref()) {
+            focus_android_window();
             let _ = cmd_hidden(&adb)
                 .args([
                     "shell",
@@ -545,6 +637,7 @@ pub async fn install_and_launch_apk(
     });
 
     if let Some(pkg) = pkg_name {
+        focus_android_window();
         let _ = cmd_hidden(&adb)
             .args(["shell", "monkey", "-p", &pkg, "-c", "android.intent.category.LAUNCHER", "1"])
             .output();

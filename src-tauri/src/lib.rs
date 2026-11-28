@@ -803,6 +803,20 @@ async fn download_and_install_item(
         save_json(&state.data_dir.join("library.json"), &*lib)?;
     }
 
+    if item.item_type == "android" {
+        if let Some(apk) = item.executable_path.clone() {
+            let d_dir = state.data_dir.clone();
+            let e_dir = PathBuf::from(&state.settings.lock().unwrap().emulators_dir);
+            std::thread::spawn(move || {
+                android_container::prepare_apk_after_download(
+                    &d_dir,
+                    &e_dir,
+                    std::path::Path::new(&apk),
+                );
+            });
+        }
+    }
+
     state.cancellations.lock().unwrap().remove(&task_id);
     emit_progress(
         &app,
@@ -1203,6 +1217,9 @@ pub fn run() {
                 load_json(&data_dir.join("library.json")).unwrap_or_default();
             let session: Option<AuthSession> = load_json(&data_dir.join("auth_session.json"));
 
+            let has_android = library.iter().any(|i| i.item_type == "android");
+            let emu_dir_prewarm = PathBuf::from(&settings.emulators_dir);
+
             app.manage(AppState {
                 data_dir,
                 library: Mutex::new(library),
@@ -1210,6 +1227,12 @@ pub fn run() {
                 cancellations: Mutex::new(HashMap::new()),
                 auth_token: Mutex::new(session.map(|s| s.token)),
             });
+
+            if has_android {
+                std::thread::spawn(move || {
+                    android_container::prewarm_container_if_needed(&emu_dir_prewarm);
+                });
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
