@@ -1,7 +1,23 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+
+/// Creates a `Command` with `CREATE_NO_WINDOW` on Windows so CLI tools
+/// (`adb`, `aapt2`, `zipalign`, `apksigner`, `keytool`, `emulator`) never flash CMD windows.
+fn cmd_hidden<S: AsRef<OsStr>>(program: S) -> Command {
+    let mut cmd = Command::new(program);
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -104,7 +120,7 @@ fn ensure_debug_keystore(data_dir: &Path) -> Result<PathBuf, String> {
         return Ok(ks);
     }
     let _ = std::fs::create_dir_all(data_dir);
-    let out = Command::new("keytool")
+    let out = cmd_hidden("keytool")
         .args([
             "-genkeypair",
             "-v",
@@ -142,11 +158,11 @@ fn sign_apk_if_needed(data_dir: &Path, apk_path: &Path) -> Result<(), String> {
     };
     let apk_str = apk_path.to_string_lossy().to_string();
     let verify_out = if cfg!(target_os = "windows") {
-        Command::new("cmd")
+        cmd_hidden("cmd")
             .args(["/C", &apksigner.to_string_lossy(), "verify", &apk_str])
             .output()
     } else {
-        Command::new(&apksigner).args(["verify", &apk_str]).output()
+        cmd_hidden(&apksigner).args(["verify", &apk_str]).output()
     };
 
     if let Ok(v) = verify_out {
@@ -157,7 +173,7 @@ fn sign_apk_if_needed(data_dir: &Path, apk_path: &Path) -> Result<(), String> {
 
     if let Some(zipalign) = find_zipalign() {
         let aligned = apk_path.with_extension("aligned.apk");
-        let z_out = Command::new(zipalign)
+        let z_out = cmd_hidden(zipalign)
             .args(["-p", "-f", "4", &apk_str, &aligned.to_string_lossy()])
             .output();
         if let Ok(zo) = z_out {
@@ -172,7 +188,7 @@ fn sign_apk_if_needed(data_dir: &Path, apk_path: &Path) -> Result<(), String> {
     let ks = ensure_debug_keystore(data_dir)?;
     let ks_str = ks.to_string_lossy().to_string();
     let sign_out = if cfg!(target_os = "windows") {
-        Command::new("cmd")
+        cmd_hidden("cmd")
             .args([
                 "/C",
                 &apksigner.to_string_lossy(),
@@ -189,7 +205,7 @@ fn sign_apk_if_needed(data_dir: &Path, apk_path: &Path) -> Result<(), String> {
             ])
             .output()
     } else {
-        Command::new(&apksigner)
+        cmd_hidden(&apksigner)
             .args([
                 "sign",
                 "--ks",
@@ -233,7 +249,7 @@ pub fn find_aapt2() -> Option<PathBuf> {
 }
 
 pub fn list_avds(emulator_bin: &Path) -> Vec<String> {
-    let Ok(out) = Command::new(emulator_bin).arg("-list-avds").output() else {
+    let Ok(out) = cmd_hidden(emulator_bin).arg("-list-avds").output() else {
         return Vec::new();
     };
     String::from_utf8_lossy(&out.stdout)
@@ -244,7 +260,7 @@ pub fn list_avds(emulator_bin: &Path) -> Vec<String> {
 }
 
 pub fn list_running_devices(adb_bin: &Path) -> Vec<String> {
-    let Ok(out) = Command::new(adb_bin).arg("devices").output() else {
+    let Ok(out) = cmd_hidden(adb_bin).arg("devices").output() else {
         return Vec::new();
     };
     String::from_utf8_lossy(&out.stdout)
@@ -294,7 +310,7 @@ pub fn start_container(avd_name: Option<String>) -> Result<String, String> {
         .ok_or_else(|| "No Android Virtual Device (AVD) found. Create one in Android Studio.".to_string())?;
 
     // Direct GPU-accelerated native window (no scrcpy encoding lag, no phone skin, no boot anim).
-    Command::new(&emu)
+    cmd_hidden(&emu)
         .args([
             "-avd",
             &target,
@@ -316,12 +332,12 @@ pub fn start_container(avd_name: Option<String>) -> Result<String, String> {
 
 pub fn stop_container(emulators_dir: &Path) -> Result<(), String> {
     let adb = find_adb(emulators_dir).ok_or_else(|| "ADB not found".to_string())?;
-    let _ = Command::new(&adb).args(["emu", "kill"]).output();
+    let _ = cmd_hidden(&adb).args(["emu", "kill"]).output();
     Ok(())
 }
 
 fn list_third_party_packages(adb: &Path) -> HashSet<String> {
-    let Ok(out) = Command::new(adb)
+    let Ok(out) = cmd_hidden(adb)
         .args(["shell", "pm", "list", "packages", "-3"])
         .output()
     else {
@@ -379,7 +395,7 @@ fn parse_badging_output(txt: &str) -> Option<ApkBadgingInfo> {
 
 fn inspect_apk_badging(apk: &Path) -> Option<ApkBadgingInfo> {
     let aapt2 = find_aapt2()?;
-    let out = Command::new(aapt2)
+    let out = cmd_hidden(aapt2)
         .args(["dump", "badging", &apk.to_string_lossy()])
         .output()
         .ok()?;
@@ -414,7 +430,7 @@ fn check_abi_compatibility(apk_abis: &[String], device_abilist_csv: &str) -> Res
 }
 
 fn is_package_version_installed(adb: &Path, pkg: &str, expected_vc: Option<&str>) -> bool {
-    let Ok(out) = Command::new(adb)
+    let Ok(out) = cmd_hidden(adb)
         .args(["shell", "dumpsys", "package", pkg])
         .output()
     else {
@@ -434,7 +450,7 @@ fn is_package_version_installed(adb: &Path, pkg: &str, expected_vc: Option<&str>
 }
 
 fn device_abi_list(adb: &Path) -> String {
-    let Ok(out) = Command::new(adb)
+    let Ok(out) = cmd_hidden(adb)
         .args(["shell", "getprop", "ro.product.cpu.abilist"])
         .output()
     else {
@@ -459,7 +475,7 @@ pub async fn install_and_launch_apk(
         for _ in 0..45 {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             if !list_running_devices(&adb).is_empty() {
-                let boot = Command::new(&adb)
+                let boot = cmd_hidden(&adb)
                     .args(["shell", "getprop", "sys.boot_completed"])
                     .output();
                 if let Ok(b) = boot {
@@ -481,7 +497,7 @@ pub async fn install_and_launch_apk(
         check_abi_compatibility(&info.native_abis, &dev_abis)?;
 
         if is_package_version_installed(&adb, &info.package_name, info.version_code.as_deref()) {
-            let _ = Command::new(&adb)
+            let _ = cmd_hidden(&adb)
                 .args([
                     "shell",
                     "monkey",
@@ -501,7 +517,7 @@ pub async fn install_and_launch_apk(
     let before_pkgs = list_third_party_packages(&adb);
 
     let apk_str = apk_path.to_string_lossy().to_string();
-    let install_out = Command::new(&adb)
+    let install_out = cmd_hidden(&adb)
         .args(["install", "-r", &apk_str])
         .output()
         .map_err(|e| format!("Failed to run adb install: {e}"))?;
@@ -517,7 +533,7 @@ pub async fn install_and_launch_apk(
     });
 
     if let Some(pkg) = pkg_name {
-        let _ = Command::new(&adb)
+        let _ = cmd_hidden(&adb)
             .args(["shell", "monkey", "-p", &pkg, "-c", "android.intent.category.LAUNCHER", "1"])
             .output();
     }

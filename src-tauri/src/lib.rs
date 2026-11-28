@@ -300,9 +300,14 @@ fn send_android_key(state: State<'_, AppState>, keycode: i32) -> Result<(), Stri
     let Some(adb) = android_container::find_adb(&emu_dir) else {
         return Err("ADB not found".to_string());
     };
-    Command::new(adb)
-        .args(["shell", "input", "keyevent", &keycode.to_string()])
-        .spawn()
+    let mut cmd = Command::new(adb);
+    cmd.args(["shell", "input", "keyevent", &keycode.to_string()]);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.spawn()
         .map_err(|e| format!("Failed to send keyevent: {e}"))?;
     Ok(())
 }
