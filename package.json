@@ -1,6 +1,6 @@
 {
   "name": "hextapp-launcher",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "description": "Hextapp Desktop Launcher with embedded NexusCompress engine & Emulator Manager",
