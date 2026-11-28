@@ -54,7 +54,11 @@ export default function LibraryView({ library, onLaunch, onRefresh }) {
               <div className="card-body">
                 <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                   <span className="badge">
-                    {item.itemType === 'retro' ? `RETRO · ${item.consoleSlug}` : 'PC'}
+                    {item.itemType === 'retro'
+                      ? `RETRO · ${item.consoleSlug}`
+                      : item.itemType === 'android'
+                      ? 'ANDROID'
+                      : 'PC'}
                   </span>
                   {item.status === 'needs_exe_selection' && (
                     <span className="badge badge-warn">Verify .exe</span>

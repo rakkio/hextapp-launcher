@@ -346,7 +346,13 @@ async fn launch_game(state: State<'_, AppState>, item_id: String) -> Result<(), 
             .ok_or_else(|| "Item not found in library".to_string())?
     };
 
-    if item.item_type == "android" {
+    let is_apk_file = item
+        .executable_path
+        .as_deref()
+        .map(|p| p.to_ascii_lowercase().ends_with(".apk"))
+        .unwrap_or(false);
+
+    if item.item_type == "android" || is_apk_file {
         let emu_dir = PathBuf::from(&state.settings.lock().unwrap().emulators_dir);
         let apk = item
             .executable_path
@@ -746,6 +752,7 @@ async fn download_and_install_item(
         let _ = fs::remove_file(&archive_path);
     }
 
+    let mut item_type = item_type;
     let (exe_path, is_installer, status) = if item_type == "android" {
         let apk = detector::find_rom_file(&install_dir, &[".apk".to_string()])
             .map(|p| p.to_string_lossy().to_string());
@@ -760,7 +767,18 @@ async fn download_and_install_item(
         (rom, false, "installed".to_string())
     } else {
         let candidates = detector::scan_pc_executables(&install_dir);
-        if candidates.len() == 1 {
+        if candidates.is_empty() {
+            if let Some(apk) = detector::find_rom_file(&install_dir, &[".apk".to_string()]) {
+                item_type = "android".to_string();
+                (
+                    Some(apk.to_string_lossy().to_string()),
+                    false,
+                    "installed".to_string(),
+                )
+            } else {
+                (None, false, "needs_exe_selection".to_string())
+            }
+        } else if candidates.len() == 1 {
             (
                 Some(candidates[0].path.clone()),
                 candidates[0].is_installer,
@@ -1213,8 +1231,25 @@ pub fn run() {
                 .unwrap_or_else(|_| PathBuf::from("./data"));
             let settings: LauncherSettings =
                 load_json(&data_dir.join("settings.json")).unwrap_or_else(default_settings);
-            let library: Vec<LibraryItem> =
+            let mut library: Vec<LibraryItem> =
                 load_json(&data_dir.join("library.json")).unwrap_or_default();
+            let mut library_migrated = false;
+            for item in &mut library {
+                let is_apk = item
+                    .executable_path
+                    .as_deref()
+                    .map(|p| p.to_ascii_lowercase().ends_with(".apk"))
+                    .unwrap_or(false);
+                if is_apk && item.item_type != "android" {
+                    item.item_type = "android".to_string();
+                    item.is_installer = false;
+                    item.status = "installed".to_string();
+                    library_migrated = true;
+                }
+            }
+            if library_migrated {
+                let _ = save_json(&data_dir.join("library.json"), &library);
+            }
             let session: Option<AuthSession> = load_json(&data_dir.join("auth_session.json"));
 
             let has_android = library.iter().any(|i| i.item_type == "android");

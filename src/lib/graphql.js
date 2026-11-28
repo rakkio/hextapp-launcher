@@ -136,11 +136,17 @@ export function inferItemKind(item) {
   const normalizedCat = rawCat.replace(/-retro$/, '');
   const platform = (item?.platform || '').toUpperCase();
   const contentType = (item?.contentType || '').toLowerCase();
+  const rawSlug = (item?.slug || '').toLowerCase();
 
   if (RETRO_SLUGS.has(normalizedCat)) {
     return { itemType: 'retro', consoleSlug: normalizedCat };
   }
-  if (platform === 'ANDROID' || contentType === 'apk') {
+  if (
+    platform === 'ANDROID' ||
+    contentType === 'apk' ||
+    rawCat.includes('android') ||
+    rawSlug.includes('-android')
+  ) {
     return { itemType: 'android', consoleSlug: null };
   }
   for (const slug of RETRO_SLUGS) {
