@@ -1407,6 +1407,26 @@ pub fn run() {
             if library_migrated {
                 let _ = save_json(&data_dir.join("library.json"), &library);
             }
+            // Harden all PC installation folders to Medium/RX on startup so no leftover
+            // Low-Integrity ACE from a crashed session leaves one game writable by another.
+            let pc_paths: Vec<(PathBuf, Option<PathBuf>)> = library
+                .iter()
+                .filter(|i| i.item_type == "pc" && !i.install_path.is_empty())
+                .map(|i| {
+                    let exe_dir = i
+                        .executable_path
+                        .as_deref()
+                        .and_then(|p| Path::new(p).parent().map(|d| d.to_path_buf()));
+                    (PathBuf::from(&i.install_path), exe_dir)
+                })
+                .collect();
+            if !pc_paths.is_empty() {
+                std::thread::spawn(move || {
+                    for (inst, exe_d) in pc_paths {
+                        pc_sandbox::harden_install_dir(&inst, exe_d.as_deref());
+                    }
+                });
+            }
             let session: Option<AuthSession> = load_json(&data_dir.join("auth_session.json"));
 
             let has_android = library.iter().any(|i| i.item_type == "android");

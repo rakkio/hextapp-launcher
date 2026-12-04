@@ -11,7 +11,7 @@ pub enum SandboxBackendKind {
 
 impl Default for SandboxBackendKind {
     fn default() -> Self {
-        Self::AppContainer
+        Self::Restricted
     }
 }
 
@@ -54,7 +54,7 @@ pub struct IsolationPolicy {
 impl Default for IsolationPolicy {
     fn default() -> Self {
         Self {
-            backend: SandboxBackendKind::AppContainer,
+            backend: SandboxBackendKind::Restricted,
             mode: GameMode::Single,
             permissions: Vec::new(),
             max_processes: Some(64),

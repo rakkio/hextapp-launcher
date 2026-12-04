@@ -4,7 +4,7 @@ import { invokeCmd } from '../lib/tauriBridge.js';
 import { useI18n } from '../lib/i18n.js';
 
 const DEFAULT_ISOLATION = {
-  backend: 'appcontainer',
+  backend: 'restricted',
   mode: 'single',
   permissions: [],
   maxProcesses: 64,
@@ -303,18 +303,18 @@ export default function LibraryView({ library, onLaunch, onRefresh }) {
                 <div style={{ fontSize: 12, fontWeight: 700, marginBottom: 6 }}>Backend de ejecución</div>
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                   <button
-                    className={`btn ${policyDraft.backend === 'appcontainer' ? 'btn-success' : ''}`}
-                    style={{ flex: 1 }}
-                    onClick={() => setPolicyDraft((p) => ({ ...p, backend: 'appcontainer' }))}
-                  >
-                    AppContainer (Recomendado)
-                  </button>
-                  <button
                     className={`btn ${policyDraft.backend === 'restricted' ? 'btn-success' : ''}`}
                     style={{ flex: 1 }}
                     onClick={() => setPolicyDraft((p) => ({ ...p, backend: 'restricted' }))}
                   >
-                    Restringido (Modo compatible)
+                    Restringido (Recomendado)
+                  </button>
+                  <button
+                    className={`btn ${policyDraft.backend === 'appcontainer' ? 'btn-success' : ''}`}
+                    style={{ flex: 1 }}
+                    onClick={() => setPolicyDraft((p) => ({ ...p, backend: 'appcontainer' }))}
+                  >
+                    AppContainer (Estricto)
                   </button>
                   {capabilities.vmSupported && (
                     <button
@@ -326,9 +326,9 @@ export default function LibraryView({ library, onLaunch, onRefresh }) {
                     </button>
                   )}
                 </div>
-                {policyDraft.backend === 'restricted' && (
+                {policyDraft.backend === 'appcontainer' && (
                   <p className="subtitle" style={{ fontSize: 11, color: '#f59e0b', marginTop: 6 }}>
-                    Restringido · menor aislamiento: permite lectura de ProgramData/otras unidades y no cierra red sin Firewall de administrador. Úsalo solo si AppContainer falla al arrancar.
+                    AppContainer · aislamiento máximo, pero bloquea LocalLow/Documentos en juegos Unity o motores que usan carpetas conocidas de Windows (puede causar errores al guardar).
                   </p>
                 )}
               </div>

@@ -401,6 +401,37 @@ fn apply_sandbox_acls(
     }
 }
 
+/// Restores Medium integrity + Read/Execute (RX) on a game's installation folder
+/// when its process exits so no other Low-Integrity game can infect or modify it.
+pub fn harden_install_dir(install_path: &Path, exe_dir: Option<&Path>) {
+    if !cfg!(target_os = "windows") {
+        return;
+    }
+    let mut dirs = Vec::new();
+    if install_path.exists() {
+        dirs.push(install_path);
+    }
+    if let Some(ed) = exe_dir {
+        if ed != install_path && ed.exists() {
+            dirs.push(ed);
+        }
+    }
+    for dir in dirs {
+        let _ = Command::new("icacls")
+            .arg(dir)
+            .args(["/remove:g", "*S-1-5-32-545", "/Q"])
+            .output();
+        let _ = Command::new("icacls")
+            .arg(dir)
+            .args(["/grant", "*S-1-5-32-545:(OI)(CI)RX", "/Q"])
+            .output();
+        let _ = Command::new("icacls")
+            .arg(dir)
+            .args(["/setintegritylevel", "(OI)(CI)Medium", "/Q"])
+            .output();
+    }
+}
+
 pub struct WindowsRestrictedBackend;
 
 impl SandboxBackend for WindowsRestrictedBackend {
@@ -433,6 +464,7 @@ impl SandboxBackend for WindowsRestrictedBackend {
         let max_procs = ctx.item.isolation.max_processes.unwrap_or(64).max(4);
         #[cfg(target_os = "windows")]
         let flags = launch_windows_restricted(
+            Path::new(&ctx.item.install_path),
             ctx.exe_path,
             ctx.work_dir,
             &clean_env,
@@ -912,6 +944,7 @@ struct WindowsLaunchFlags {
 
 #[cfg(target_os = "windows")]
 fn launch_windows_restricted(
+    install_path: &Path,
     exe_path: &Path,
     work_dir: &Path,
     clean_env: &HashMap<String, String>,
@@ -1141,6 +1174,8 @@ fn launch_windows_restricted(
                     let proc_raw = pi.hProcess.0;
                     let job_raw = job.0;
                     let started = Instant::now();
+                    let install_owned = install_path.to_path_buf();
+                    let work_owned = work_dir.to_path_buf();
                     std::thread::spawn(move || {
                         let p = HANDLE(proc_raw);
                         let j = HANDLE(job_raw);
@@ -1151,6 +1186,7 @@ fn launch_windows_restricted(
                         if code != 0 {
                             eprintln!("[pc_sandbox] restricted child exited with code 0x{code:08X} ({code}) in {elapsed}ms");
                         }
+                        harden_install_dir(&install_owned, Some(&work_owned));
                         if let Some(cb) = on_exit {
                             cb(code, elapsed);
                         }
