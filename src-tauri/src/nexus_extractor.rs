@@ -87,6 +87,7 @@ fn detect_archive_format(archive_path: &Path) -> Result<&'static str, String> {
         "nxs6" | "nxs" => Ok("nxs6"),
         "zip" => Ok("zip"),
         "7z" => Ok("7z"),
+        "iso" => Ok("iso"),
         other => Err(format!("Unsupported archive format: .{other}")),
     }
 }
@@ -133,8 +134,24 @@ pub fn extract_archive(archive_path: &Path, output_dir: &Path) -> Result<Vec<Pat
                 .map_err(|e| format!("7z extraction failed: {e}"))?;
             collect_files(output_dir)
         }
+        "iso" => extract_iso(archive_path, output_dir),
         other => Err(format!("Unsupported archive format: .{other}")),
     }
+}
+
+fn extract_iso(iso_path: &Path, output_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let out = std::process::Command::new("tar")
+        .arg("-xf")
+        .arg(iso_path)
+        .arg("-C")
+        .arg(output_dir)
+        .output()
+        .map_err(|e| format!("Failed to invoke tar for ISO extraction: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("ISO extraction failed: {stderr}"));
+    }
+    collect_files(output_dir)
 }
 
 fn extract_solid_archive(archive_path: &Path, output_dir: &Path) -> Result<Vec<PathBuf>, String> {

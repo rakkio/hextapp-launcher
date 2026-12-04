@@ -1,0 +1,1231 @@
+use crate::models::{
+    ExeReputationReport, GameMode, IsolationPolicy, LibraryItem, SandboxBackendKind,
+    SandboxCapabilities, SandboxPermission,
+};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Instant;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SandboxLaunchResult {
+    pub backend_used: String,
+    pub mode: GameMode,
+    pub permissions_active: Vec<SandboxPermission>,
+    pub saves_dir: String,
+    pub ephemeral_dir: String,
+    pub firewall_applied: bool,
+    pub restricted_token_applied: bool,
+    pub low_integrity_applied: bool,
+    pub ui_limits_applied: bool,
+    pub warnings: Vec<String>,
+}
+
+pub fn get_sandbox_capabilities() -> SandboxCapabilities {
+    let vm_supported = if cfg!(target_os = "windows") {
+        Path::new("C:\\Windows\\System32\\WindowsSandbox.exe").exists()
+    } else {
+        false
+    };
+    SandboxCapabilities {
+        os: std::env::consts::OS,
+        vm_supported,
+        appcontainer_supported: cfg!(target_os = "windows"),
+    }
+}
+
+pub struct SandboxLaunchContext<'a> {
+    pub item: &'a LibraryItem,
+    pub exe_path: &'a Path,
+    pub work_dir: &'a Path,
+    pub data_dir: &'a Path,
+    pub on_exit: Option<Arc<dyn Fn(u32, u64) + Send + Sync>>,
+}
+
+pub trait SandboxBackend {
+    fn name(&self) -> &'static str;
+    fn launch(&self, ctx: &SandboxLaunchContext<'_>) -> Result<SandboxLaunchResult, String>;
+}
+
+/// Computes SHA-256 hash and basic manifest metadata without uploading the binary anywhere.
+pub fn compute_exe_reputation(exe_path: &Path) -> Result<ExeReputationReport, String> {
+    let meta = fs::metadata(exe_path)
+        .map_err(|e| format!("Failed to inspect executable {}: {e}", exe_path.display()))?;
+    let file = File::open(exe_path)
+        .map_err(|e| format!("Failed to open executable {}: {e}", exe_path.display()))?;
+
+    let mut reader = BufReader::with_capacity(1024 * 1024, file);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    let mut requires_elevation_manifest = false;
+    let needle = b"requireAdministrator";
+
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("Failed to hash executable: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        if !requires_elevation_manifest && buf[..n].windows(needle.len()).any(|w| w == needle) {
+            requires_elevation_manifest = true;
+        }
+    }
+
+    let digest = hasher.finalize();
+    let sha256: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let virustotal_url = format!("https://www.virustotal.com/gui/file/{sha256}");
+
+    Ok(ExeReputationReport {
+        sha256,
+        file_size: meta.len(),
+        virustotal_url,
+        requires_elevation_manifest,
+    })
+}
+
+pub fn sandbox_root_dir(data_dir: &Path, item_id: &str) -> PathBuf {
+    let safe_id: String = item_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    data_dir.join("sandbox").join(safe_id)
+}
+
+pub fn prepare_sandbox_dirs(
+    data_dir: &Path,
+    item: &LibraryItem,
+) -> Result<(PathBuf, PathBuf, Option<PathBuf>), String> {
+    let root = sandbox_root_dir(data_dir, &item.id);
+    let saves_dir = root.join("saves");
+    let ephemeral_dir = root.join("ephemeral");
+
+    // Ephemeral profile/temp is wiped on every launch so malware cannot persist there.
+    if ephemeral_dir.exists() {
+        let _ = fs::remove_dir_all(&ephemeral_dir);
+    }
+    fs::create_dir_all(&saves_dir)
+        .map_err(|e| format!("Failed to create saves sandbox dir: {e}"))?;
+    let _ = fs::create_dir_all(saves_dir.join("Documents").join("My Games"));
+    let _ = fs::create_dir_all(saves_dir.join("Saved Games"));
+    fs::create_dir_all(ephemeral_dir.join("temp"))
+        .map_err(|e| format!("Failed to create ephemeral temp dir: {e}"))?;
+    fs::create_dir_all(ephemeral_dir.join("appdata"))
+        .map_err(|e| format!("Failed to create ephemeral appdata dir: {e}"))?;
+    fs::create_dir_all(ephemeral_dir.join("localappdata"))
+        .map_err(|e| format!("Failed to create ephemeral localappdata dir: {e}"))?;
+
+    let session_dir = if item.isolation.mode == GameMode::Multi
+        && item.isolation.permissions.contains(&SandboxPermission::Sesion)
+    {
+        let dir = root.join("session");
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("Failed to create session dir: {e}"))?;
+        Some(dir)
+    } else {
+        None
+    };
+
+    Ok((saves_dir, ephemeral_dir, session_dir))
+}
+
+/// Builds a sanitized environment map: strips tokens/SSH keys and redirects profile paths
+/// into the game's isolated sandbox folders instead of the user's real %USERPROFILE%.
+pub fn build_clean_env(
+    saves_dir: &Path,
+    ephemeral_dir: &Path,
+    session_dir: Option<&Path>,
+) -> HashMap<String, String> {
+    let mut env = HashMap::new();
+    let keep_vars = [
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        "PATH",
+        "SYSTEMDRIVE",
+        "OS",
+        "PROCESSOR_ARCHITECTURE",
+        "NUMBER_OF_PROCESSORS",
+    ];
+    for key in keep_vars {
+        if let Ok(val) = std::env::var(key) {
+            env.insert(key.to_string(), val);
+        }
+    }
+
+    let profile_path = session_dir
+        .unwrap_or(saves_dir)
+        .to_string_lossy()
+        .to_string();
+    let appdata = ephemeral_dir.join("appdata").to_string_lossy().to_string();
+    let localappdata = ephemeral_dir.join("localappdata").to_string_lossy().to_string();
+    let temp = ephemeral_dir.join("temp").to_string_lossy().to_string();
+
+    env.insert("USERPROFILE".to_string(), profile_path.clone());
+    env.insert("HOME".to_string(), profile_path);
+    env.insert("APPDATA".to_string(), appdata);
+    env.insert("LOCALAPPDATA".to_string(), localappdata);
+    env.insert("TEMP".to_string(), temp.clone());
+    env.insert("TMP".to_string(), temp);
+    env.insert("HEXTAPP_SANDBOX".to_string(), "1".to_string());
+    env.insert(
+        "HEXTAPP_SAVES_DIR".to_string(),
+        saves_dir.to_string_lossy().to_string(),
+    );
+    env.insert(
+        "SAVED_GAMES".to_string(),
+        saves_dir.join("Saved Games").to_string_lossy().to_string(),
+    );
+
+    env
+}
+
+/// Best-effort per-executable Windows Firewall policy.
+/// Singleplayer: blocks outbound (and inbound). Multiplayer: allows outbound, blocks inbound unless P2P is granted.
+fn apply_firewall_policy(
+    item_id: &str,
+    exe_path: &Path,
+    policy: &IsolationPolicy,
+) -> (bool, Option<String>) {
+    if !cfg!(target_os = "windows") {
+        return (false, None);
+    }
+
+    let safe_id: String = item_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let out_rule = format!("HextappSandbox_{safe_id}_Out");
+    let in_rule = format!("HextappSandbox_{safe_id}_In");
+    let exe_str = exe_path.to_string_lossy().to_string();
+
+    // Remove previous rules for this item first (ignore errors if not present)
+    let _ = Command::new("netsh")
+        .args(["advfirewall", "firewall", "delete", "rule", &format!("name={out_rule}")])
+        .output();
+    let _ = Command::new("netsh")
+        .args(["advfirewall", "firewall", "delete", &format!("name={in_rule}")])
+        .output();
+
+    let out_action = match policy.mode {
+        GameMode::Single => "block",
+        GameMode::Multi => "allow",
+    };
+
+    let out_res = Command::new("netsh")
+        .args([
+            "advfirewall",
+            "firewall",
+            "add",
+            "rule",
+            &format!("name={out_rule}"),
+            "dir=out",
+            &format!("action={out_action}"),
+            &format!("program={exe_str}"),
+            "enable=yes",
+        ])
+        .output();
+
+    let in_action = if policy.mode == GameMode::Multi
+        && policy.permissions.contains(&SandboxPermission::P2p)
+    {
+        "allow"
+    } else {
+        "block"
+    };
+
+    let in_res = Command::new("netsh")
+        .args([
+            "advfirewall",
+            "firewall",
+            "add",
+            "rule",
+            &format!("name={in_rule}"),
+            "dir=in",
+            &format!("action={in_action}"),
+            &format!("program={exe_str}"),
+            "enable=yes",
+        ])
+        .output();
+
+    match (out_res, in_res) {
+        (Ok(o), Ok(i)) if o.status.success() && i.status.success() => (true, None),
+        _ => (
+            false,
+            Some(
+                "Regla de Firewall no aplicada (requiere permisos de administrador una vez). El proceso sigue aislado por token y Job Object."
+                    .to_string(),
+            ),
+        ),
+    }
+}
+
+/// Best-effort cleanup of leftover HextappSandbox_* firewall rules on startup.
+pub fn cleanup_orphan_firewall_rules(item_ids: &[String]) {
+    if !cfg!(target_os = "windows") {
+        return;
+    }
+    for item_id in item_ids {
+        let safe_id: String = item_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        for suffix in ["Out", "In"] {
+            let rule = format!("HextappSandbox_{safe_id}_{suffix}");
+            let _ = Command::new("netsh")
+                .args(["advfirewall", "firewall", "delete", "rule", &format!("name={rule}")])
+                .output();
+        }
+    }
+}
+
+pub fn default_installer_target_dir(title: &str) -> PathBuf {
+    let safe_title: String = title
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            _ => c,
+        })
+        .collect::<String>()
+        .trim()
+        .trim_matches('.')
+        .to_string();
+    let folder = if safe_title.is_empty() {
+        "Game".to_string()
+    } else {
+        safe_title
+    };
+    PathBuf::from("C:\\Games").join(folder)
+}
+
+fn apply_sandbox_acls(
+    title: &str,
+    install_path: &Path,
+    exe_dir: &Path,
+    is_installer: bool,
+    saves_dir: &Path,
+    ephemeral_dir: &Path,
+    session_dir: Option<&Path>,
+    warnings: &mut Vec<String>,
+) {
+    if !cfg!(target_os = "windows") {
+        return;
+    }
+
+    // When switching from installer (M/F) to game (RX), remove prior ACE first so write rights don't linger.
+    if !is_installer {
+        let _ = Command::new("icacls")
+            .arg(install_path)
+            .args(["/remove:g", "*S-1-5-32-545", "/Q"])
+            .output();
+    }
+    let install_perm = if is_installer { "(OI)(CI)M" } else { "(OI)(CI)RX" };
+    let install_grant = format!("*S-1-5-32-545:{install_perm}");
+    let res_install = Command::new("icacls")
+        .arg(install_path)
+        .args(["/grant", &install_grant, "/Q"])
+        .output();
+    if !matches!(res_install, Ok(o) if o.status.success()) {
+        warnings.push("No se pudo aplicar ACL a la carpeta de instalación.".to_string());
+    }
+
+    if exe_dir != install_path && exe_dir.exists() {
+        if !is_installer {
+            let _ = Command::new("icacls")
+                .arg(exe_dir)
+                .args(["/remove:g", "*S-1-5-32-545", "/Q"])
+                .output();
+        }
+        let _ = Command::new("icacls")
+            .arg(exe_dir)
+            .args(["/grant", &install_grant, "/Q"])
+            .output();
+    }
+
+    if is_installer {
+        let target_dir = default_installer_target_dir(title);
+        if fs::create_dir_all(&target_dir).is_ok() {
+            let _ = Command::new("icacls")
+                .arg(&target_dir)
+                .args(["/grant", "*S-1-5-32-545:(OI)(CI)F", "/Q"])
+                .output();
+            let _ = Command::new("icacls")
+                .arg(&target_dir)
+                .args(["/setintegritylevel", "(OI)(CI)Low", "/Q"])
+                .output();
+        }
+    }
+
+    let writable_dirs: Vec<&Path> = std::iter::once(saves_dir)
+        .chain(std::iter::once(ephemeral_dir))
+        .chain(session_dir)
+        .collect();
+
+    for dir in writable_dirs {
+        let res = Command::new("icacls")
+            .arg(dir)
+            .args(["/grant", "*S-1-5-32-545:(OI)(CI)F", "/Q"])
+            .output();
+        if !matches!(res, Ok(o) if o.status.success()) {
+            warnings.push(format!("No se pudo aplicar ACL de escritura en {}", dir.display()));
+        }
+        let _ = Command::new("icacls")
+            .arg(dir)
+            .args(["/setintegritylevel", "(OI)(CI)Low", "/Q"])
+            .output();
+    }
+
+    if is_installer {
+        let _ = Command::new("icacls")
+            .arg(install_path)
+            .args(["/setintegritylevel", "(OI)(CI)Low", "/Q"])
+            .output();
+    }
+}
+
+pub struct WindowsRestrictedBackend;
+
+impl SandboxBackend for WindowsRestrictedBackend {
+    fn name(&self) -> &'static str {
+        "restricted"
+    }
+
+    fn launch(&self, ctx: &SandboxLaunchContext<'_>) -> Result<SandboxLaunchResult, String> {
+        let (saves_dir, ephemeral_dir, session_dir) = prepare_sandbox_dirs(ctx.data_dir, ctx.item)?;
+        let clean_env = build_clean_env(&saves_dir, &ephemeral_dir, session_dir.as_deref());
+        let mut warnings = Vec::new();
+
+        apply_sandbox_acls(
+            &ctx.item.title,
+            Path::new(&ctx.item.install_path),
+            ctx.work_dir,
+            ctx.item.is_installer,
+            &saves_dir,
+            &ephemeral_dir,
+            session_dir.as_deref(),
+            &mut warnings,
+        );
+
+        let (fw_ok, fw_warn) =
+            apply_firewall_policy(&ctx.item.id, ctx.exe_path, &ctx.item.isolation);
+        if let Some(w) = fw_warn {
+            warnings.push(w);
+        }
+
+        let max_procs = ctx.item.isolation.max_processes.unwrap_or(64).max(4);
+        #[cfg(target_os = "windows")]
+        let flags = launch_windows_restricted(
+            ctx.exe_path,
+            ctx.work_dir,
+            &clean_env,
+            max_procs,
+            ctx.on_exit.clone(),
+            &mut warnings,
+        )?;
+        #[cfg(target_os = "windows")]
+        let (restricted_ok, low_il_ok, ui_limits_ok) =
+            (flags.restricted_token, flags.low_integrity, flags.ui_limits);
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (clean_env, max_procs, &mut warnings);
+            return Err("WindowsRestrictedBackend solo está disponible en Windows.".to_string());
+        }
+
+        Ok(SandboxLaunchResult {
+            backend_used: self.name().to_string(),
+            mode: ctx.item.isolation.mode,
+            permissions_active: ctx.item.isolation.permissions.clone(),
+            saves_dir: saves_dir.to_string_lossy().to_string(),
+            ephemeral_dir: ephemeral_dir.to_string_lossy().to_string(),
+            firewall_applied: fw_ok,
+            restricted_token_applied: restricted_ok,
+            low_integrity_applied: low_il_ok,
+            ui_limits_applied: ui_limits_ok,
+            warnings,
+        })
+    }
+}
+
+pub struct WindowsSandboxBackend;
+
+impl SandboxBackend for WindowsSandboxBackend {
+    fn name(&self) -> &'static str {
+        "vm"
+    }
+
+    fn launch(&self, ctx: &SandboxLaunchContext<'_>) -> Result<SandboxLaunchResult, String> {
+        let (saves_dir, ephemeral_dir, _session_dir) = prepare_sandbox_dirs(ctx.data_dir, ctx.item)?;
+        let root = sandbox_root_dir(ctx.data_dir, &ctx.item.id);
+        let wsb_path = root.join("run.wsb");
+
+        let networking = match ctx.item.isolation.mode {
+            GameMode::Single => "Disable",
+            GameMode::Multi => "Enable",
+        };
+        let audio_input = if ctx.item.isolation.mode == GameMode::Multi
+            && ctx.item.isolation.permissions.contains(&SandboxPermission::Mic)
+        {
+            "Enable"
+        } else {
+            "Disable"
+        };
+
+        // Installers need write access to the install folder; games run with install folder ReadOnly.
+        let install_readonly = if ctx.item.is_installer { "false" } else { "true" };
+        let install_host = xml_escape(&ctx.item.install_path);
+        let saves_host = xml_escape(&saves_dir.to_string_lossy());
+
+        let rel_exe = ctx
+            .exe_path
+            .strip_prefix(&ctx.item.install_path)
+            .unwrap_or(ctx.exe_path.file_name().map(Path::new).unwrap_or(ctx.exe_path));
+        let sandbox_exe = format!(
+            "C:\\Users\\WDAGUtilityAccount\\Desktop\\Game\\{}",
+            rel_exe.to_string_lossy().replace('/', "\\")
+        );
+        let logon_cmd = xml_escape(&format!("cmd /c start \"\" \"{sandbox_exe}\""));
+
+        let wsb_xml = format!(
+            "<Configuration>\n  <VGpu>Enable</VGpu>\n  <Networking>{networking}</Networking>\n  <AudioInput>{audio_input}</AudioInput>\n  <ClipboardRedirection>Disable</ClipboardRedirection>\n  <PrinterRedirection>Disable</PrinterRedirection>\n  <MappedFolders>\n    <MappedFolder>\n      <HostFolder>{install_host}</HostFolder>\n      <SandboxFolder>C:\\Users\\WDAGUtilityAccount\\Desktop\\Game</SandboxFolder>\n      <ReadOnly>{install_readonly}</ReadOnly>\n    </MappedFolder>\n    <MappedFolder>\n      <HostFolder>{saves_host}</HostFolder>\n      <SandboxFolder>C:\\Users\\WDAGUtilityAccount\\Desktop\\Saves</SandboxFolder>\n      <ReadOnly>false</ReadOnly>\n    </MappedFolder>\n  </MappedFolders>\n  <LogonCommand>\n    <Command>{logon_cmd}</Command>\n  </LogonCommand>\n</Configuration>\n"
+        );
+
+        fs::write(&wsb_path, wsb_xml)
+            .map_err(|e| format!("No se pudo escribir configuración .wsb: {e}"))?;
+
+        let mut warnings = Vec::new();
+        let spawn_res = Command::new("WindowsSandbox.exe").arg(&wsb_path).spawn();
+        match spawn_res {
+            Ok(_) => {}
+            Err(e) => {
+                return Err(format!(
+                    "No se pudo iniciar Windows Sandbox ({e}). Requiere Windows 10/11 Pro o Enterprise con la característica 'Espacio aislado de Windows' activada."
+                ));
+            }
+        }
+        warnings.push("Ejecutando dentro de Windows Sandbox (VM desechable).".to_string());
+
+        Ok(SandboxLaunchResult {
+            backend_used: self.name().to_string(),
+            mode: ctx.item.isolation.mode,
+            permissions_active: ctx.item.isolation.permissions.clone(),
+            saves_dir: saves_dir.to_string_lossy().to_string(),
+            ephemeral_dir: ephemeral_dir.to_string_lossy().to_string(),
+            firewall_applied: true,
+            restricted_token_applied: true,
+            low_integrity_applied: true,
+            ui_limits_applied: true,
+            warnings,
+        })
+    }
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+pub fn launch_with_policy(ctx: &SandboxLaunchContext<'_>) -> Result<SandboxLaunchResult, String> {
+    match ctx.item.isolation.backend {
+        SandboxBackendKind::Restricted => WindowsRestrictedBackend.launch(ctx),
+        SandboxBackendKind::AppContainer => WindowsAppContainerBackend.launch(ctx),
+        SandboxBackendKind::Vm => WindowsSandboxBackend.launch(ctx),
+    }
+}
+
+pub struct WindowsAppContainerBackend;
+
+impl SandboxBackend for WindowsAppContainerBackend {
+    fn name(&self) -> &'static str {
+        "appcontainer"
+    }
+
+    fn launch(&self, ctx: &SandboxLaunchContext<'_>) -> Result<SandboxLaunchResult, String> {
+        let (saves_dir, ephemeral_dir, session_dir) = prepare_sandbox_dirs(ctx.data_dir, ctx.item)?;
+        let clean_env = build_clean_env(&saves_dir, &ephemeral_dir, session_dir.as_deref());
+        let mut warnings = Vec::new();
+
+        #[cfg(target_os = "windows")]
+        let ui_limits = launch_windows_appcontainer(
+            ctx.item,
+            ctx.exe_path,
+            ctx.work_dir,
+            &clean_env,
+            &saves_dir,
+            &ephemeral_dir,
+            session_dir.as_deref(),
+            ctx.on_exit.clone(),
+            &mut warnings,
+        )?;
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (clean_env, &mut warnings);
+            return Err("WindowsAppContainerBackend solo está disponible en Windows.".to_string());
+        }
+
+        Ok(SandboxLaunchResult {
+            backend_used: self.name().to_string(),
+            mode: ctx.item.isolation.mode,
+            permissions_active: ctx.item.isolation.permissions.clone(),
+            saves_dir: saves_dir.to_string_lossy().to_string(),
+            ephemeral_dir: ephemeral_dir.to_string_lossy().to_string(),
+            firewall_applied: true, // AppContainer enforces network isolation natively via capabilities
+            restricted_token_applied: true,
+            low_integrity_applied: true,
+            ui_limits_applied: ui_limits,
+            warnings,
+        })
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn launch_windows_appcontainer(
+    item: &LibraryItem,
+    exe_path: &Path,
+    work_dir: &Path,
+    clean_env: &HashMap<String, String>,
+    saves_dir: &Path,
+    ephemeral_dir: &Path,
+    session_dir: Option<&Path>,
+    on_exit: Option<Arc<dyn Fn(u32, u64) + Send + Sync>>,
+    warnings: &mut Vec<String>,
+) -> Result<bool, String> {
+    use std::ffi::OsStr;
+    use std::mem::{size_of, zeroed};
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::{w, PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL, PSID};
+    use windows::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSidToSidW,
+    };
+    use windows::Win32::Security::Isolation::{
+        CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
+    };
+    use windows::Win32::Security::{
+        SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
+    };
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicUIRestrictions,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOB_OBJECT_UILIMIT_DESKTOP, JOB_OBJECT_UILIMIT_DISPLAYSETTINGS,
+        JOB_OBJECT_UILIMIT_EXITWINDOWS, JOB_OBJECT_UILIMIT_HANDLES,
+        JOB_OBJECT_UILIMIT_READCLIPBOARD, JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
+    };
+    use windows::Win32::System::Threading::{
+        CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
+        InitializeProcThreadAttributeList, UpdateProcThreadAttribute, WaitForSingleObject,
+        CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS, EXTENDED_STARTUPINFO_PRESENT, INFINITE,
+        LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, STARTUPINFOEXW,
+    };
+
+    const PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY_VAL: usize = 0x0002_0007;
+    const PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES_VAL: usize = 0x0002_0009;
+    const PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_NO_REMOTE_VAL: u64 = 1u64 << 52;
+    const PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_NO_LOW_LABEL_VAL: u64 = 1u64 << 56;
+    const SE_GROUP_ENABLED_VAL: u32 = 0x0000_0004;
+
+    unsafe {
+        let safe_id: String = item
+            .id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .take(40)
+            .collect();
+        let profile_name_str = format!("Hextapp.Game.{safe_id}");
+        let profile_name_w: Vec<u16> = OsStr::new(&profile_name_str)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let app_sid = match CreateAppContainerProfile(
+            PCWSTR(profile_name_w.as_ptr()),
+            w!("Hextapp Game Sandbox"),
+            w!("Per-game AppContainer isolation profile"),
+            None,
+        ) {
+            Ok(sid) => sid,
+            Err(_) => DeriveAppContainerSidFromAppContainerName(PCWSTR(profile_name_w.as_ptr()))
+                .map_err(|e| format!("No se pudo derivar AppContainer SID: {e}"))?,
+        };
+
+        // Grant ACLs ONLY to this game's unique AppContainer SID
+        let mut sid_str_pwstr = PWSTR::null();
+        if ConvertSidToStringSidW(app_sid, &mut sid_str_pwstr).is_ok() && !sid_str_pwstr.is_null()
+        {
+            let mut len = 0usize;
+            while *sid_str_pwstr.0.add(len) != 0 {
+                len += 1;
+            }
+            let sid_str = String::from_utf16_lossy(std::slice::from_raw_parts(sid_str_pwstr.0, len));
+            let _ = LocalFree(HLOCAL(sid_str_pwstr.0 as *mut _));
+
+            if !item.is_installer {
+                let _ = Command::new("icacls")
+                    .arg(&item.install_path)
+                    .args(["/remove:g", &format!("*{sid_str}"), "/Q"])
+                    .output();
+            }
+            let install_perm = if item.is_installer { "(OI)(CI)M" } else { "(OI)(CI)RX" };
+            let _ = Command::new("icacls")
+                .arg(&item.install_path)
+                .args(["/grant", &format!("*{sid_str}:{install_perm}"), "/Q"])
+                .output();
+
+            if work_dir != Path::new(&item.install_path) && work_dir.exists() {
+                if !item.is_installer {
+                    let _ = Command::new("icacls")
+                        .arg(work_dir)
+                        .args(["/remove:g", &format!("*{sid_str}"), "/Q"])
+                        .output();
+                }
+                let _ = Command::new("icacls")
+                    .arg(work_dir)
+                    .args(["/grant", &format!("*{sid_str}:{install_perm}"), "/Q"])
+                    .output();
+            }
+
+            if item.is_installer {
+                let target_dir = default_installer_target_dir(&item.title);
+                if fs::create_dir_all(&target_dir).is_ok() {
+                    let _ = Command::new("icacls")
+                        .arg(&target_dir)
+                        .args(["/grant", &format!("*{sid_str}:(OI)(CI)F"), "/Q"])
+                        .output();
+                }
+            }
+
+            let rw_grant = format!("*{sid_str}:(OI)(CI)F");
+            for dir in std::iter::once(saves_dir)
+                .chain(std::iter::once(ephemeral_dir))
+                .chain(session_dir)
+            {
+                let _ = Command::new("icacls")
+                    .arg(dir)
+                    .args(["/grant", &rw_grant, "/Q"])
+                    .output();
+            }
+        }
+
+        // Map policy -> AppContainer capabilities
+        // Single: [] (no network!)
+        // Multi: internetClient (S-1-15-3-1)
+        // Multi + P2p: + internetClientServer (S-1-15-3-2)
+        let mut cap_sids_raw: Vec<PSID> = Vec::new();
+        if item.isolation.mode == GameMode::Multi {
+            let mut inet_sid = PSID::default();
+            if ConvertStringSidToSidW(w!("S-1-15-3-1"), &mut inet_sid).is_ok() {
+                cap_sids_raw.push(inet_sid);
+            }
+            if item.isolation.permissions.contains(&SandboxPermission::P2p) {
+                let mut p2p_sid = PSID::default();
+                if ConvertStringSidToSidW(w!("S-1-15-3-2"), &mut p2p_sid).is_ok() {
+                    cap_sids_raw.push(p2p_sid);
+                }
+            }
+        }
+
+        let mut cap_attrs: Vec<SID_AND_ATTRIBUTES> = cap_sids_raw
+            .iter()
+            .map(|&s| SID_AND_ATTRIBUTES {
+                Sid: s,
+                Attributes: SE_GROUP_ENABLED_VAL,
+            })
+            .collect();
+
+        let mut sec_caps = SECURITY_CAPABILITIES {
+            AppContainerSid: app_sid,
+            Capabilities: if cap_attrs.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                cap_attrs.as_mut_ptr()
+            },
+            CapabilityCount: cap_attrs.len() as u32,
+            Reserved: 0,
+        };
+
+        // Job Object limits
+        let job = CreateJobObjectW(None, None)
+            .map_err(|e| format!("Failed to create Job Object: {e}"))?;
+        let max_procs = item.isolation.max_processes.unwrap_or(64).max(4);
+        let mut job_info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
+        job_info.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        job_info.BasicLimitInformation.ActiveProcessLimit = max_procs;
+        let _ = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &job_info as *const _ as *const _,
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        let ui_info = JOBOBJECT_BASIC_UI_RESTRICTIONS {
+            UIRestrictionsClass: JOB_OBJECT_UILIMIT_READCLIPBOARD
+                | JOB_OBJECT_UILIMIT_WRITECLIPBOARD
+                | JOB_OBJECT_UILIMIT_HANDLES
+                | JOB_OBJECT_UILIMIT_DESKTOP
+                | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
+                | JOB_OBJECT_UILIMIT_EXITWINDOWS,
+        };
+        let ui_limits = SetInformationJobObject(
+            job,
+            JobObjectBasicUIRestrictions,
+            &ui_info as *const _ as *const _,
+            size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() as u32,
+        )
+        .is_ok();
+
+        // Attribute list with SECURITY_CAPABILITIES + MITIGATION_POLICY (no remote / no low-label DLLs)
+        let mut attr_size = 0usize;
+        let _ = InitializeProcThreadAttributeList(LPPROC_THREAD_ATTRIBUTE_LIST::default(), 2, 0, &mut attr_size);
+        let mut attr_buf = vec![0u8; attr_size];
+        let attr_list = LPPROC_THREAD_ATTRIBUTE_LIST(attr_buf.as_mut_ptr() as *mut _);
+        InitializeProcThreadAttributeList(attr_list, 2, 0, &mut attr_size)
+            .map_err(|e| format!("InitializeProcThreadAttributeList failed: {e}"))?;
+
+        let mut mitigation_flags: u64 = PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_NO_REMOTE_VAL
+            | PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_NO_LOW_LABEL_VAL;
+        let _ = UpdateProcThreadAttribute(
+            attr_list,
+            0,
+            PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY_VAL,
+            Some(&mut mitigation_flags as *mut _ as *const _),
+            size_of::<u64>(),
+            None,
+            None,
+        );
+
+        if let Err(e) = UpdateProcThreadAttribute(
+            attr_list,
+            0,
+            PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES_VAL,
+            Some(&mut sec_caps as *mut _ as *const _),
+            size_of::<SECURITY_CAPABILITIES>(),
+            None,
+            None,
+        ) {
+            DeleteProcThreadAttributeList(attr_list);
+            let _ = CloseHandle(job);
+            return Err(format!("UpdateProcThreadAttribute failed: {e}"));
+        }
+
+        let mut cmd_line: Vec<u16> = OsStr::new(&format!("\"{}\"", exe_path.display()))
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let work_dir_w: Vec<u16> = work_dir
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let mut env_block: Vec<u16> = Vec::new();
+        for (k, v) in clean_env {
+            env_block.extend(OsStr::new(&format!("{k}={v}")).encode_wide());
+            env_block.push(0);
+        }
+        env_block.push(0);
+
+        let mut desktop_w: Vec<u16> = OsStr::new("WinSta0\\Default")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut si_ex: STARTUPINFOEXW = zeroed();
+        si_ex.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        si_ex.StartupInfo.lpDesktop = PWSTR(desktop_w.as_mut_ptr());
+        si_ex.lpAttributeList = attr_list;
+        let mut pi: PROCESS_INFORMATION = zeroed();
+
+        let res = CreateProcessW(
+            None,
+            PWSTR(cmd_line.as_mut_ptr()),
+            None,
+            None,
+            false,
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS,
+            Some(env_block.as_ptr() as *const _),
+            PCWSTR(work_dir_w.as_ptr()),
+            &si_ex.StartupInfo,
+            &mut pi,
+        );
+
+        DeleteProcThreadAttributeList(attr_list);
+        for s in cap_sids_raw {
+            let _ = LocalFree(HLOCAL(s.0));
+        }
+
+        match res {
+            Ok(_) => {
+                let _ = AssignProcessToJobObject(job, pi.hProcess);
+                let _ = CloseHandle(pi.hThread);
+                let proc_raw = pi.hProcess.0;
+                let job_raw = job.0;
+                let started = Instant::now();
+                std::thread::spawn(move || {
+                    let p = HANDLE(proc_raw);
+                    let j = HANDLE(job_raw);
+                    WaitForSingleObject(p, INFINITE);
+                    let mut code = 0u32;
+                    let _ = GetExitCodeProcess(p, &mut code);
+                    let elapsed = started.elapsed().as_millis() as u64;
+                    if code != 0 {
+                        eprintln!("[pc_sandbox] appcontainer child exited with code 0x{code:08X} ({code}) in {elapsed}ms");
+                    }
+                    if let Some(cb) = on_exit {
+                        cb(code, elapsed);
+                    }
+                    let _ = CloseHandle(p);
+                    let _ = CloseHandle(j);
+                });
+                Ok(ui_limits)
+            }
+            Err(e) if e.code().0 as u32 & 0xFFFF == 225 => {
+                let _ = CloseHandle(job);
+                Err(
+                    "Windows Defender bloqueó el ejecutable antes de iniciar el contenedor (0x800700E1). Revisa su hash SHA-256 en el botón del escudo (VirusTotal). Si verificas que es un falso positivo y lo permites manualmente en el Historial de protección de Seguridad de Windows, Hextapp lo ejecutará aislado dentro de AppContainer."
+                        .to_string(),
+                )
+            }
+            Err(e) => {
+                let _ = CloseHandle(job);
+                warnings.push(format!("AppContainer CreateProcessW error: {e}"));
+                Err(format!("No se pudo iniciar en AppContainer: {e}"))
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct WindowsLaunchFlags {
+    restricted_token: bool,
+    low_integrity: bool,
+    ui_limits: bool,
+}
+
+#[cfg(target_os = "windows")]
+fn launch_windows_restricted(
+    exe_path: &Path,
+    work_dir: &Path,
+    clean_env: &HashMap<String, String>,
+    max_processes: u32,
+    on_exit: Option<Arc<dyn Fn(u32, u64) + Send + Sync>>,
+    warnings: &mut Vec<String>,
+) -> Result<WindowsLaunchFlags, String> {
+    use std::ffi::OsStr;
+    use std::mem::{size_of, zeroed};
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::core::{w, PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL, PSID};
+    use windows::Win32::Security::Authorization::ConvertStringSidToSidW;
+    use windows::Win32::Security::{
+        CreateRestrictedToken, GetLengthSid, GetTokenInformation, SetTokenInformation,
+        TokenIntegrityLevel, TokenLogonSid, DISABLE_MAX_PRIVILEGE, SID_AND_ATTRIBUTES,
+        TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_GROUPS,
+        TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    };
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicUIRestrictions,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOB_OBJECT_UILIMIT_DESKTOP, JOB_OBJECT_UILIMIT_DISPLAYSETTINGS,
+        JOB_OBJECT_UILIMIT_EXITWINDOWS, JOB_OBJECT_UILIMIT_HANDLES,
+        JOB_OBJECT_UILIMIT_READCLIPBOARD, JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
+    };
+    use windows::Win32::System::Threading::{
+        CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess, OpenProcessToken,
+        WaitForSingleObject, CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS, INFINITE,
+        PROCESS_INFORMATION, STARTUPINFOW,
+    };
+
+    unsafe {
+        // 1. Create Job Object: kills tree on close + configurable process cap + UI/clipboard isolation
+        let job = CreateJobObjectW(None, None)
+            .map_err(|e| format!("Failed to create Windows Job Object: {e}"))?;
+        let mut job_info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
+        job_info.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        job_info.BasicLimitInformation.ActiveProcessLimit = max_processes;
+
+        if let Err(e) = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &job_info as *const _ as *const _,
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        ) {
+            let _ = CloseHandle(job);
+            return Err(format!("Failed to configure Job Object limits: {e}"));
+        }
+
+        let ui_info = JOBOBJECT_BASIC_UI_RESTRICTIONS {
+            UIRestrictionsClass: JOB_OBJECT_UILIMIT_READCLIPBOARD
+                | JOB_OBJECT_UILIMIT_WRITECLIPBOARD
+                | JOB_OBJECT_UILIMIT_HANDLES
+                | JOB_OBJECT_UILIMIT_DESKTOP
+                | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
+                | JOB_OBJECT_UILIMIT_EXITWINDOWS,
+        };
+        let ui_limits = SetInformationJobObject(
+            job,
+            JobObjectBasicUIRestrictions,
+            &ui_info as *const _ as *const _,
+            size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() as u32,
+        )
+        .is_ok();
+        if !ui_limits {
+            warnings.push("No se pudieron aplicar límites UI/Portapapeles en el Job Object.".to_string());
+        }
+
+        // 2. Build Restricted Token:
+        // - Deny-only for BUILTIN\Administrators (S-1-5-32-544)
+        // - RestrictingSids = [BUILTIN\Users (S-1-5-32-545), per-game SID] so %USERPROFILE% is unreadable
+        // - Low Integrity (S-1-16-4096) to block writes to Medium/High integrity locations
+        let mut current_token = HANDLE::default();
+        let mut restricted_token = HANDLE::default();
+        let mut low_integrity_applied = false;
+
+        let mut admin_sid = PSID::default();
+        let mut users_sid = PSID::default();
+        let mut restricted_sid = PSID::default();
+        let mut everyone_sid = PSID::default();
+        let mut low_sid = PSID::default();
+
+        let sids_ok = ConvertStringSidToSidW(w!("S-1-5-32-544"), &mut admin_sid).is_ok()
+            && ConvertStringSidToSidW(w!("S-1-5-32-545"), &mut users_sid).is_ok()
+            && ConvertStringSidToSidW(w!("S-1-5-12"), &mut restricted_sid).is_ok()
+            && ConvertStringSidToSidW(w!("S-1-1-0"), &mut everyone_sid).is_ok();
+
+        let token_ok = sids_ok
+            && OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT,
+                &mut current_token,
+            )
+            .is_ok()
+            && {
+                let disable_sids = [SID_AND_ATTRIBUTES {
+                    Sid: admin_sid,
+                    Attributes: 0,
+                }];
+                // Include BUILTIN\Users, RESTRICTED, Everyone, and TokenLogonSid so Windows
+                // subsystem DLLs initialize, while %USERPROFILE% (which only grants User/SYSTEM/Admins) stays blocked.
+                let mut logon_buf = vec![0u8; 256];
+                let mut ret_len = 0u32;
+                let mut restrict_sids = vec![
+                    SID_AND_ATTRIBUTES {
+                        Sid: users_sid,
+                        Attributes: 0,
+                    },
+                    SID_AND_ATTRIBUTES {
+                        Sid: restricted_sid,
+                        Attributes: 0,
+                    },
+                    SID_AND_ATTRIBUTES {
+                        Sid: everyone_sid,
+                        Attributes: 0,
+                    },
+                ];
+                match GetTokenInformation(
+                    current_token,
+                    TokenLogonSid,
+                    Some(logon_buf.as_mut_ptr() as *mut _),
+                    logon_buf.len() as u32,
+                    &mut ret_len,
+                ) {
+                    Ok(_) => {
+                        let groups = &*(logon_buf.as_ptr() as *const TOKEN_GROUPS);
+                        eprintln!("[pc_sandbox] TokenLogonSid GroupCount={}", groups.GroupCount);
+                        if groups.GroupCount > 0 {
+                            restrict_sids.push(SID_AND_ATTRIBUTES {
+                                Sid: groups.Groups[0].Sid,
+                                Attributes: 0,
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[pc_sandbox] GetTokenInformation(TokenLogonSid) failed: {e}");
+                    }
+                }
+                CreateRestrictedToken(
+                    current_token,
+                    DISABLE_MAX_PRIVILEGE,
+                    Some(&disable_sids),
+                    None,
+                    Some(&restrict_sids),
+                    &mut restricted_token,
+                )
+                .is_ok()
+            };
+
+        if !current_token.is_invalid() {
+            let _ = CloseHandle(current_token);
+        }
+
+        if token_ok && ConvertStringSidToSidW(w!("S-1-16-4096"), &mut low_sid).is_ok() {
+            let sid_len = GetLengthSid(low_sid) as usize;
+            let mut buf = vec![0u8; size_of::<TOKEN_MANDATORY_LABEL>() + sid_len];
+            let label = &mut *(buf.as_mut_ptr() as *mut TOKEN_MANDATORY_LABEL);
+            let sid_dst = buf.as_mut_ptr().add(size_of::<TOKEN_MANDATORY_LABEL>());
+            std::ptr::copy_nonoverlapping(low_sid.0 as *const u8, sid_dst, sid_len);
+            label.Label = SID_AND_ATTRIBUTES {
+                Sid: PSID(sid_dst as *mut _),
+                Attributes: 0x0000_0020, // SE_GROUP_INTEGRITY
+            };
+            low_integrity_applied = SetTokenInformation(
+                restricted_token,
+                TokenIntegrityLevel,
+                buf.as_ptr() as *const _,
+                buf.len() as u32,
+            )
+            .is_ok();
+            let _ = LocalFree(HLOCAL(low_sid.0));
+        }
+
+        for sid in [admin_sid, users_sid, restricted_sid, everyone_sid] {
+            if !sid.is_invalid() {
+                let _ = LocalFree(HLOCAL(sid.0));
+            }
+        }
+
+        if token_ok {
+            let mut cmd_line: Vec<u16> = OsStr::new(&format!("\"{}\"", exe_path.display()))
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let work_dir_w: Vec<u16> = work_dir
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+
+            let mut env_block: Vec<u16> = Vec::new();
+            for (k, v) in clean_env {
+                env_block.extend(OsStr::new(&format!("{k}={v}")).encode_wide());
+                env_block.push(0);
+            }
+            env_block.push(0);
+
+            let mut desktop_w: Vec<u16> = OsStr::new("WinSta0\\Default")
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut si: STARTUPINFOW = zeroed();
+            si.cb = size_of::<STARTUPINFOW>() as u32;
+            si.lpDesktop = PWSTR(desktop_w.as_mut_ptr());
+            let mut pi: PROCESS_INFORMATION = zeroed();
+
+            let res = CreateProcessAsUserW(
+                restricted_token,
+                None,
+                PWSTR(cmd_line.as_mut_ptr()),
+                None,
+                None,
+                false,
+                CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS,
+                Some(env_block.as_ptr() as *const _),
+                PCWSTR(work_dir_w.as_ptr()),
+                &si,
+                &mut pi,
+            );
+            let _ = CloseHandle(restricted_token);
+
+            match res {
+                Ok(_) => {
+                    let _ = AssignProcessToJobObject(job, pi.hProcess);
+                    let _ = CloseHandle(pi.hThread);
+                    let proc_raw = pi.hProcess.0;
+                    let job_raw = job.0;
+                    let started = Instant::now();
+                    std::thread::spawn(move || {
+                        let p = HANDLE(proc_raw);
+                        let j = HANDLE(job_raw);
+                        WaitForSingleObject(p, INFINITE);
+                        let mut code = 0u32;
+                        let _ = GetExitCodeProcess(p, &mut code);
+                        let elapsed = started.elapsed().as_millis() as u64;
+                        if code != 0 {
+                            eprintln!("[pc_sandbox] restricted child exited with code 0x{code:08X} ({code}) in {elapsed}ms");
+                        }
+                        if let Some(cb) = on_exit {
+                            cb(code, elapsed);
+                        }
+                        let _ = CloseHandle(p);
+                        let _ = CloseHandle(j);
+                    });
+                    return Ok(WindowsLaunchFlags {
+                        restricted_token: true,
+                        low_integrity: low_integrity_applied,
+                        ui_limits,
+                    });
+                }
+                Err(e) if e.code().0 as u32 & 0xFFFF == 225 => {
+                    let _ = CloseHandle(job);
+                    return Err(
+                        "Windows Defender bloqueó el ejecutable antes de iniciar el sandbox (0x800700E1). Revisa su hash SHA-256 en el botón del escudo (VirusTotal)."
+                            .to_string(),
+                    );
+                }
+                Err(e) if e.code().0 as u32 & 0xFFFF == 740 => {
+                    let _ = CloseHandle(job);
+                    return Err(
+                        "Este ejecutable requiere elevación UAC (error 740). Por seguridad, Hextapp nunca ejecuta juegos no confiables como Administrador. Cambia el backend a 'Windows Sandbox (VM)' en la configuración del juego."
+                            .to_string(),
+                    );
+                }
+                Err(e) => {
+                    warnings.push(format!(
+                        "Token restringido no pudo iniciar el proceso ({e}); degradando a Job Object + entorno limpio (sin aislamiento de archivos)."
+                    ));
+                }
+            }
+        } else {
+            warnings.push(
+                "No se pudo crear token restringido; aplicando solo Job Object y entorno limpio."
+                    .to_string(),
+            );
+        }
+
+        let mut cmd = Command::new(exe_path);
+        cmd.current_dir(work_dir).env_clear().envs(clean_env);
+        match cmd.spawn() {
+            Ok(mut child) => {
+                let proc_handle = HANDLE(child.as_raw_handle() as isize);
+                let _ = AssignProcessToJobObject(job, proc_handle);
+                let job_raw = job.0;
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                    let _ = CloseHandle(HANDLE(job_raw));
+                });
+                Ok(WindowsLaunchFlags {
+                    restricted_token: false,
+                    low_integrity: false,
+                    ui_limits,
+                })
+            }
+            Err(e) if e.raw_os_error() == Some(740) => {
+                let _ = CloseHandle(job);
+                Err(
+                    "Este ejecutable requiere elevación UAC (error 740). Por seguridad, Hextapp nunca ejecuta juegos no confiables como Administrador. Cambia el backend a 'Windows Sandbox (VM)' en la configuración del juego."
+                        .to_string(),
+                )
+            }
+            Err(e) => {
+                let _ = CloseHandle(job);
+                Err(format!("Failed to start game: {e}"))
+            }
+        }
+    }
+}

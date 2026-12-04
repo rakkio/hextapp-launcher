@@ -1,6 +1,92 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SandboxBackendKind {
+    Restricted,
+    AppContainer,
+    Vm,
+}
+
+impl Default for SandboxBackendKind {
+    fn default() -> Self {
+        Self::AppContainer
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GameMode {
+    Single,
+    Multi,
+}
+
+impl Default for GameMode {
+    fn default() -> Self {
+        Self::Single
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SandboxPermission {
+    P2p,
+    Mic,
+    Sesion,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IsolationPolicy {
+    #[serde(default)]
+    pub backend: SandboxBackendKind,
+    #[serde(default)]
+    pub mode: GameMode,
+    #[serde(default)]
+    pub permissions: Vec<SandboxPermission>,
+    #[serde(default)]
+    pub max_processes: Option<u32>,
+    #[serde(default)]
+    pub verified_sha256: Option<String>,
+}
+
+impl Default for IsolationPolicy {
+    fn default() -> Self {
+        Self {
+            backend: SandboxBackendKind::AppContainer,
+            mode: GameMode::Single,
+            permissions: Vec::new(),
+            max_processes: Some(64),
+            verified_sha256: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SandboxCapabilities {
+    pub os: &'static str,
+    pub vm_supported: bool,
+    pub appcontainer_supported: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompatSettings {
+    #[serde(default)]
+    pub dll_overrides: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExeReputationReport {
+    pub sha256: String,
+    pub file_size: u64,
+    pub virustotal_url: String,
+    pub requires_elevation_manifest: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LibraryItem {
@@ -15,6 +101,10 @@ pub struct LibraryItem {
     pub is_installer: bool,
     pub status: String, // "installed" | "needs_exe_selection"
     pub installed_at: String,
+    #[serde(default)]
+    pub isolation: IsolationPolicy,
+    #[serde(default)]
+    pub compat: CompatSettings,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

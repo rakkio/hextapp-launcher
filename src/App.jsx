@@ -49,6 +49,8 @@ export default function App() {
   const [authModalMode, setAuthModalMode] = useState(null); // null | 'login' | 'register'
   const [updateInfo, setUpdateInfo] = useState(null);
   const [updatingApp, setUpdatingApp] = useState(false);
+  const [launchNotice, setLaunchNotice] = useState(null);
+  const [earlyExitPrompt, setEarlyExitPrompt] = useState(null);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-arcade', arcadeMode ? 'true' : 'false');
@@ -112,6 +114,7 @@ export default function App() {
 
     let unlisten = () => {};
     let unlistenDeep = () => {};
+    let unlistenEarlyExit = () => {};
 
     listenEvent('task-progress', (payload) => {
       setTasks((prev) => ({
@@ -126,6 +129,12 @@ export default function App() {
       unlisten = fn;
     });
 
+    listenEvent('sandbox-early-exit', (payload) => {
+      setEarlyExitPrompt(payload);
+    }).then((fn) => {
+      unlistenEarlyExit = fn;
+    });
+
     onDeepLink((urls) => {
       if (urls?.length) setTab('explore');
     }).then((fn) => {
@@ -135,6 +144,7 @@ export default function App() {
     return () => {
       unlisten();
       unlistenDeep();
+      unlistenEarlyExit();
     };
   }, []);
 
@@ -169,9 +179,18 @@ export default function App() {
       if (item.itemType === 'android') {
         setTab('android');
       }
-      await invokeCmd('launch_game', { itemId: item.id });
+      const res = await invokeCmd('launch_game', { itemId: item.id });
+      if (res && (res.warnings?.length || res.backendUsed)) {
+        setLaunchNotice({
+          title: item.title,
+          backend: res.backendUsed,
+          mode: res.mode,
+          savesDir: res.savesDir,
+          warnings: res.warnings || [],
+        });
+      }
     } catch (err) {
-      alert(err.message);
+      alert(err?.message || String(err));
     }
   };
 
@@ -400,6 +419,90 @@ export default function App() {
 
         <div className="workspace-body">
           <div className="center-scroll">
+            {earlyExitPrompt && (
+              <div
+                className="card"
+                style={{
+                  padding: '10px 14px',
+                  marginBottom: 14,
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: 12,
+                  borderColor: '#f59e0b',
+                }}
+              >
+                <div style={{ fontSize: 12 }}>
+                  <strong>{earlyExitPrompt.title}</strong> se cerró al arrancar (código{' '}
+                  <code>0x{(earlyExitPrompt.exitCode >>> 0).toString(16).toUpperCase()}</code>).
+                  ¿Probar en modo compatible (<strong>Restringido · menor aislamiento</strong>)?
+                </div>
+                <div style={{ display: 'flex', gap: 8, shrink: 0 }}>
+                  <button
+                    className="btn btn-success"
+                    style={{ padding: '4px 10px', fontSize: 11 }}
+                    onClick={async () => {
+                      const target = library.find((i) => i.id === earlyExitPrompt.itemId);
+                      if (target) {
+                        await invokeCmd('set_item_isolation_policy', {
+                          itemId: target.id,
+                          isolation: {
+                            backend: 'restricted',
+                            mode: target.isolation?.mode || 'single',
+                            permissions: target.isolation?.permissions || [],
+                            maxProcesses: target.isolation?.maxProcesses ?? 64,
+                          },
+                        });
+                        await refreshState();
+                        setEarlyExitPrompt(null);
+                        handleLaunchItem(target);
+                      }
+                    }}
+                  >
+                    Probar modo compatible
+                  </button>
+                  <button
+                    className="btn"
+                    style={{ padding: '4px 8px', fontSize: 11 }}
+                    onClick={() => setEarlyExitPrompt(null)}
+                  >
+                    Cerrar
+                  </button>
+                </div>
+              </div>
+            )}
+            {launchNotice && (
+              <div
+                className="card"
+                style={{
+                  padding: '10px 14px',
+                  marginBottom: 14,
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'flex-start',
+                  gap: 12,
+                  borderColor: launchNotice.warnings.length ? '#f59e0b' : 'var(--accent)',
+                }}
+              >
+                <div style={{ fontSize: 12 }}>
+                  <strong>{launchNotice.title}</strong> — ejecutado con{' '}
+                  <code>{launchNotice.backend}</code> ({launchNotice.mode}). Saves:{' '}
+                  <code style={{ wordBreak: 'break-all' }}>{launchNotice.savesDir}</code>
+                  {launchNotice.warnings.map((w, idx) => (
+                    <div key={idx} style={{ color: '#f59e0b', marginTop: 4 }}>
+                      ⚠ {w}
+                    </div>
+                  ))}
+                </div>
+                <button
+                  className="btn"
+                  style={{ padding: '3px 8px', fontSize: 11 }}
+                  onClick={() => setLaunchNotice(null)}
+                >
+                  Cerrar
+                </button>
+              </div>
+            )}
             {(tab === 'home' || tab === 'explore') && (
               <CatalogView
                 library={library}

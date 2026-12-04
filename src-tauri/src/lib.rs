@@ -1,14 +1,16 @@
 mod android_container;
 mod detector;
 mod emulators;
-mod models;
+pub mod models;
 mod nexus_extractor;
+pub mod pc_sandbox;
 mod win_embed;
 
 use directories::UserDirs;
 use futures_util::StreamExt;
 use models::{
-    DownloadProgress, EmulatorStatus, ExecutableCandidate, LauncherSettings, LibraryItem,
+    CompatSettings, DownloadProgress, EmulatorStatus, ExeReputationReport, ExecutableCandidate,
+    IsolationPolicy, LauncherSettings, LibraryItem, SandboxCapabilities,
 };
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -243,8 +245,19 @@ fn get_registry_json() -> String {
 }
 
 #[tauri::command]
-fn scan_executables(install_path: String) -> Vec<ExecutableCandidate> {
-    detector::scan_pc_executables(Path::new(&install_path))
+fn scan_executables(install_path: String, title: Option<String>) -> Vec<ExecutableCandidate> {
+    let mut list = detector::scan_pc_executables(Path::new(&install_path));
+    if let Some(t) = title {
+        let extra = pc_sandbox::default_installer_target_dir(&t);
+        if extra.exists() && extra != Path::new(&install_path) {
+            for cand in detector::scan_pc_executables(&extra) {
+                if !list.iter().any(|x| x.path == cand.path) {
+                    list.push(cand);
+                }
+            }
+        }
+    }
+    list
 }
 
 #[tauri::command]
@@ -337,7 +350,50 @@ fn send_android_key(state: State<'_, AppState>, keycode: i32) -> Result<(), Stri
 }
 
 #[tauri::command]
-async fn launch_game(state: State<'_, AppState>, item_id: String) -> Result<(), String> {
+async fn extract_isos_in_item(
+    state: State<'_, AppState>,
+    item_id: String,
+) -> Result<Vec<ExecutableCandidate>, String> {
+    let install_path = {
+        let lib = state.library.lock().unwrap();
+        let item = lib
+            .iter()
+            .find(|i| i.id == item_id)
+            .ok_or_else(|| "Item not found".to_string())?;
+        PathBuf::from(&item.install_path)
+    };
+
+    let iso_path = detector::find_rom_file(&install_path, &[".iso".to_string()])
+        .ok_or_else(|| "No se encontró ningún archivo .iso en la carpeta del juego.".to_string())?;
+
+    tokio::task::spawn_blocking(move || {
+        nexus_extractor::extract_archive(&iso_path, &install_path)?;
+        Ok::<Vec<ExecutableCandidate>, String>(detector::scan_pc_executables(&install_path))
+    })
+    .await
+    .map_err(|e| format!("ISO extract task error: {e}"))?
+}
+
+#[tauri::command]
+fn get_sandbox_capabilities() -> SandboxCapabilities {
+    pc_sandbox::get_sandbox_capabilities()
+}
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SandboxEarlyExitPayload {
+    item_id: String,
+    title: String,
+    exit_code: u32,
+    elapsed_ms: u64,
+}
+
+#[tauri::command]
+async fn launch_game(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    item_id: String,
+) -> Result<Option<pc_sandbox::SandboxLaunchResult>, String> {
     let item = {
         let lib = state.library.lock().unwrap();
         lib.iter()
@@ -359,7 +415,8 @@ async fn launch_game(state: State<'_, AppState>, item_id: String) -> Result<(), 
             .as_deref()
             .map(PathBuf::from)
             .ok_or_else(|| "No .apk file found in extracted folder".to_string())?;
-        return android_container::install_and_launch_apk(&state.data_dir, &emu_dir, &apk).await;
+        android_container::install_and_launch_apk(&state.data_dir, &emu_dir, &apk).await?;
+        return Ok(None);
     }
 
     if item.item_type == "retro" {
@@ -373,7 +430,8 @@ async fn launch_game(state: State<'_, AppState>, item_id: String) -> Result<(), 
             .as_deref()
             .map(PathBuf::from)
             .ok_or_else(|| "ROM file not detected in install folder".to_string())?;
-        return emulators::launch_retro_rom(&emu_dir, console, &rom_path).await;
+        emulators::launch_retro_rom(&emu_dir, console, &rom_path).await?;
+        return Ok(None);
     }
 
     let exe = item
@@ -394,42 +452,74 @@ async fn launch_game(state: State<'_, AppState>, item_id: String) -> Result<(), 
         .parent()
         .unwrap_or_else(|| Path::new(&item.install_path));
 
-    if cfg!(target_os = "windows") && ext == "msi" {
-        Command::new("msiexec")
-            .args(["/i", exe])
-            .current_dir(work_dir)
-            .spawn()
-            .map_err(|e| format!("Failed to start MSI installer: {e}"))?;
-        return Ok(());
+    if cfg!(target_os = "windows") && (ext == "msi" || ext == "bat" || ext == "cmd") {
+        return Err(
+            "Los instaladores .msi/.bat/.cmd no se ejecutan directamente en el host por seguridad. Usa el backend 'Windows Sandbox (VM)' o selecciona el .exe principal."
+                .to_string(),
+        );
     }
 
-    if cfg!(target_os = "windows") && (ext == "bat" || ext == "cmd") {
-        Command::new("cmd")
-            .args(["/C", exe])
-            .current_dir(work_dir)
-            .spawn()
-            .map_err(|e| format!("Failed to start script: {e}"))?;
-        return Ok(());
-    }
-
-    match Command::new(exe_path).current_dir(work_dir).spawn() {
-        Ok(_) => Ok(()),
-        Err(e) if cfg!(target_os = "windows") && e.raw_os_error() == Some(740) => {
-            // UAC elevation required (common for PC game setups / older titles)
-            let ps_exe = exe.replace('\'', "''");
-            let ps_dir = work_dir.to_string_lossy().replace('\'', "''");
-            Command::new("powershell")
-                .args([
-                    "-NoProfile",
-                    "-Command",
-                    &format!("Start-Process -FilePath '{ps_exe}' -WorkingDirectory '{ps_dir}' -Verb RunAs"),
-                ])
-                .spawn()
-                .map_err(|pe| format!("Failed to launch with elevation: {pe}"))?;
-            Ok(())
+    let item_id_cb = item.id.clone();
+    let item_title_cb = item.title.clone();
+    let app_cb = app.clone();
+    let on_exit = Arc::new(move |code: u32, elapsed_ms: u64| {
+        if code != 0 && elapsed_ms < 5000 {
+            let _ = app_cb.emit(
+                "sandbox-early-exit",
+                SandboxEarlyExitPayload {
+                    item_id: item_id_cb.clone(),
+                    title: item_title_cb.clone(),
+                    exit_code: code,
+                    elapsed_ms,
+                },
+            );
         }
-        Err(e) => Err(format!("Failed to start game: {e}")),
-    }
+    });
+
+    let ctx = pc_sandbox::SandboxLaunchContext {
+        item: &item,
+        exe_path,
+        work_dir,
+        data_dir: &state.data_dir,
+        on_exit: Some(on_exit),
+    };
+    let result = pc_sandbox::launch_with_policy(&ctx)?;
+    Ok(Some(result))
+}
+
+#[tauri::command]
+fn set_item_isolation_policy(
+    state: State<'_, AppState>,
+    item_id: String,
+    isolation: IsolationPolicy,
+) -> Result<LibraryItem, String> {
+    let mut lib = state.library.lock().unwrap();
+    let item = lib
+        .iter_mut()
+        .find(|i| i.id == item_id)
+        .ok_or_else(|| "Item not found".to_string())?;
+    item.isolation = isolation;
+    let updated = item.clone();
+    save_json(&state.data_dir.join("library.json"), &*lib)?;
+    Ok(updated)
+}
+
+#[tauri::command]
+fn check_item_exe_reputation(
+    state: State<'_, AppState>,
+    item_id: String,
+) -> Result<ExeReputationReport, String> {
+    let exe = {
+        let lib = state.library.lock().unwrap();
+        let item = lib
+            .iter()
+            .find(|i| i.id == item_id)
+            .ok_or_else(|| "Item not found".to_string())?;
+        item.executable_path
+            .clone()
+            .ok_or_else(|| "No executable selected for this game".to_string())?
+    };
+    pc_sandbox::compute_exe_reputation(Path::new(&exe))
 }
 
 #[derive(serde::Serialize)]
@@ -594,12 +684,34 @@ async fn download_and_install_item(
         .to_string();
     let mut archive_path = downloads_dir.join(&filename);
 
-    let is_web_host = {
-        let lower = download_url.to_ascii_lowercase();
-        lower.contains("gofile.io/d/") || lower.contains("mediafire.com/")
-    };
+    let is_gofile = download_url.to_ascii_lowercase().contains("gofile.io/d/");
+    let is_mediafire = download_url.to_ascii_lowercase().contains("mediafire.com/");
 
-    let effective_url = if download_url.starts_with("http://") {
+    // Para Gofile, intentar primero resolver por API del backend (que ya rota entre mirrors activos).
+    let mut resolved_direct_url: Option<String> = None;
+    if is_gofile || download_url.starts_with("http://") {
+        let probe_url = format!("https://api.hextapp.com/api/download/{id}?json=1");
+        if let Ok(resp) = reqwest::Client::new().get(&probe_url).send().await {
+            if resp.status().is_success() {
+                if let Ok(json) = resp.json::<serde_json::Value>().await {
+                    if let Some(u) = json
+                        .get("data")
+                        .and_then(|d| d.get("url"))
+                        .and_then(|u| u.as_str())
+                        .filter(|u| u.starts_with("https://") && !u.contains("gofile.io/d/"))
+                    {
+                        resolved_direct_url = Some(u.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let is_web_host = (is_gofile && resolved_direct_url.is_none()) || is_mediafire;
+
+    let effective_url = if let Some(ref direct) = resolved_direct_url {
+        direct.clone()
+    } else if download_url.starts_with("http://") {
         format!("https://api.hextapp.com/api/download/{id}")
     } else {
         download_url.clone()
@@ -649,6 +761,17 @@ async fn download_and_install_item(
     };
 
     if let Err(err) = dl_res {
+        if !cancel_flag.load(Ordering::SeqCst) && download_url.to_ascii_lowercase().contains("gofile.io") {
+            let report_url = format!("https://api.hextapp.com/api/download/{id}/report-broken");
+            let dead = download_url.clone();
+            tokio::spawn(async move {
+                let _ = reqwest::Client::new()
+                    .post(&report_url)
+                    .json(&serde_json::json!({ "url": dead }))
+                    .send()
+                    .await;
+            });
+        }
         state.cancellations.lock().unwrap().remove(&task_id);
         let stage = if cancel_flag.load(Ordering::SeqCst) {
             "cancelled"
@@ -733,6 +856,13 @@ async fn download_and_install_item(
     };
 
     if let Err(err) = extract_res {
+        let msg = if err.to_ascii_lowercase().contains("premature eof")
+            || err.to_ascii_lowercase().contains("unexpected eof")
+        {
+            format!("{err} — El archivo descargado está incompleto o truncado; reintenta la descarga.")
+        } else {
+            err
+        };
         emit_progress(
             &app,
             DownloadProgress {
@@ -742,10 +872,10 @@ async fn download_and_install_item(
                 progress: 0.0,
                 downloaded_bytes: 0,
                 total_bytes: 0,
-                message: err.clone(),
+                message: msg.clone(),
             },
         );
-        return Err(err);
+        return Err(msg);
     }
 
     if settings.delete_archive_after_extract {
@@ -766,7 +896,22 @@ async fn download_and_install_item(
             .map(|p| p.to_string_lossy().to_string());
         (rom, false, "installed".to_string())
     } else {
-        let candidates = detector::scan_pc_executables(&install_dir);
+        let mut candidates = detector::scan_pc_executables(&install_dir);
+        if candidates.is_empty() {
+            if let Some(iso_path) = detector::find_rom_file(&install_dir, &[".iso".to_string()]) {
+                let iso_clone = iso_path.clone();
+                let dir_clone = install_dir.clone();
+                if tokio::task::spawn_blocking(move || {
+                    nexus_extractor::extract_archive(&iso_clone, &dir_clone)
+                })
+                .await
+                .map_err(|e| format!("ISO task error: {e}"))?
+                .is_ok()
+                {
+                    candidates = detector::scan_pc_executables(&install_dir);
+                }
+            }
+        }
         if candidates.is_empty() {
             if let Some(apk) = detector::find_rom_file(&install_dir, &[".apk".to_string()]) {
                 item_type = "android".to_string();
@@ -812,6 +957,8 @@ async fn download_and_install_item(
         is_installer,
         status,
         installed_at: format!("{:?}", std::time::SystemTime::now()),
+        isolation: IsolationPolicy::default(),
+        compat: CompatSettings::default(),
     };
 
     {
@@ -1210,13 +1357,20 @@ async fn download_file(
                     stage: "downloading".into(),
                     progress: pct,
                     downloaded_bytes: downloaded,
-                    total_bytes: total,
-                    message: msg,
-                },
-            );
-        }
+                total_bytes: total,
+                message: msg,
+            },
+        );
     }
-    Ok(())
+}
+file.flush().map_err(|e| format!("Flush error: {e}"))?;
+if total > 0 && downloaded < total {
+    let _ = fs::remove_file(dest);
+    return Err(format!(
+        "Descarga incompleta ({downloaded} de {total} bytes). El servidor cerró la conexión antes de terminar; reintenta la descarga."
+    ));
+}
+Ok(())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1253,7 +1407,16 @@ pub fn run() {
             let session: Option<AuthSession> = load_json(&data_dir.join("auth_session.json"));
 
             let has_android = library.iter().any(|i| i.item_type == "android");
+            let pc_ids: Vec<String> = library
+                .iter()
+                .filter(|i| i.item_type == "pc")
+                .map(|i| i.id.clone())
+                .collect();
             let emu_dir_prewarm = PathBuf::from(&settings.emulators_dir);
+
+            std::thread::spawn(move || {
+                pc_sandbox::cleanup_orphan_firewall_rules(&pc_ids);
+            });
 
             app.manage(AppState {
                 data_dir,
@@ -1294,6 +1457,10 @@ pub fn run() {
             get_registry_json,
             scan_executables,
             set_item_executable,
+            extract_isos_in_item,
+            get_sandbox_capabilities,
+            set_item_isolation_policy,
+            check_item_exe_reputation,
             launch_game,
             download_and_install_item,
             cancel_download,
