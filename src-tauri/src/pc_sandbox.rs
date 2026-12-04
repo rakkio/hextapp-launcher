@@ -115,12 +115,13 @@ pub fn prepare_sandbox_dirs(
         .map_err(|e| format!("Failed to create saves sandbox dir: {e}"))?;
     let _ = fs::create_dir_all(saves_dir.join("Documents").join("My Games"));
     let _ = fs::create_dir_all(saves_dir.join("Saved Games"));
+    let _ = fs::create_dir_all(saves_dir.join("AppData").join("Roaming"));
+    let _ = fs::create_dir_all(saves_dir.join("AppData").join("Local"));
+    let _ = fs::create_dir_all(saves_dir.join("AppData").join("LocalLow"));
+    let _ = fs::create_dir_all(saves_dir.join("ProgramData"));
+    let _ = fs::create_dir_all(saves_dir.join("Public").join("Documents"));
     fs::create_dir_all(ephemeral_dir.join("temp"))
         .map_err(|e| format!("Failed to create ephemeral temp dir: {e}"))?;
-    fs::create_dir_all(ephemeral_dir.join("appdata"))
-        .map_err(|e| format!("Failed to create ephemeral appdata dir: {e}"))?;
-    fs::create_dir_all(ephemeral_dir.join("localappdata"))
-        .map_err(|e| format!("Failed to create ephemeral localappdata dir: {e}"))?;
 
     let session_dir = if item.isolation.mode == GameMode::Multi
         && item.isolation.permissions.contains(&SandboxPermission::Sesion)
@@ -154,6 +155,8 @@ pub fn build_clean_env(
         "OS",
         "PROCESSOR_ARCHITECTURE",
         "NUMBER_OF_PROCESSORS",
+        "USERNAME",
+        "USERDOMAIN",
     ];
     for key in keep_vars {
         if let Ok(val) = std::env::var(key) {
@@ -165,14 +168,25 @@ pub fn build_clean_env(
         .unwrap_or(saves_dir)
         .to_string_lossy()
         .to_string();
-    let appdata = ephemeral_dir.join("appdata").to_string_lossy().to_string();
-    let localappdata = ephemeral_dir.join("localappdata").to_string_lossy().to_string();
+    let appdata = saves_dir.join("AppData").join("Roaming").to_string_lossy().to_string();
+    let localappdata = saves_dir.join("AppData").join("Local").to_string_lossy().to_string();
+    let programdata = saves_dir.join("ProgramData").to_string_lossy().to_string();
+    let public_dir = saves_dir.join("Public").to_string_lossy().to_string();
     let temp = ephemeral_dir.join("temp").to_string_lossy().to_string();
 
+    if let Some((drive, rest)) = profile_path.split_once('\\') {
+        if drive.ends_with(':') {
+            env.insert("HOMEDRIVE".to_string(), drive.to_string());
+            env.insert("HOMEPATH".to_string(), format!("\\{rest}"));
+        }
+    }
     env.insert("USERPROFILE".to_string(), profile_path.clone());
     env.insert("HOME".to_string(), profile_path);
     env.insert("APPDATA".to_string(), appdata);
     env.insert("LOCALAPPDATA".to_string(), localappdata);
+    env.insert("PROGRAMDATA".to_string(), programdata.clone());
+    env.insert("ALLUSERSPROFILE".to_string(), programdata);
+    env.insert("PUBLIC".to_string(), public_dir);
     env.insert("TEMP".to_string(), temp.clone());
     env.insert("TMP".to_string(), temp);
     env.insert("HEXTAPP_SANDBOX".to_string(), "1".to_string());
@@ -320,33 +334,29 @@ fn apply_sandbox_acls(
         return;
     }
 
-    // When switching from installer (M/F) to game (RX), remove prior ACE first so write rights don't linger.
-    if !is_installer {
-        let _ = Command::new("icacls")
-            .arg(install_path)
-            .args(["/remove:g", "*S-1-5-32-545", "/Q"])
-            .output();
-    }
-    let install_perm = if is_installer { "(OI)(CI)M" } else { "(OI)(CI)RX" };
-    let install_grant = format!("*S-1-5-32-545:{install_perm}");
+    // Allow Modify (M) + Low Integrity on install_path/exe_dir so games that store
+    // local saves, configs, or INI files beside their executable can save properly.
+    let install_grant = "*S-1-5-32-545:(OI)(CI)M";
     let res_install = Command::new("icacls")
         .arg(install_path)
-        .args(["/grant", &install_grant, "/Q"])
+        .args(["/grant", install_grant, "/Q"])
         .output();
     if !matches!(res_install, Ok(o) if o.status.success()) {
         warnings.push("No se pudo aplicar ACL a la carpeta de instalación.".to_string());
     }
+    let _ = Command::new("icacls")
+        .arg(install_path)
+        .args(["/setintegritylevel", "(OI)(CI)Low", "/Q"])
+        .output();
 
     if exe_dir != install_path && exe_dir.exists() {
-        if !is_installer {
-            let _ = Command::new("icacls")
-                .arg(exe_dir)
-                .args(["/remove:g", "*S-1-5-32-545", "/Q"])
-                .output();
-        }
         let _ = Command::new("icacls")
             .arg(exe_dir)
-            .args(["/grant", &install_grant, "/Q"])
+            .args(["/grant", install_grant, "/Q"])
+            .output();
+        let _ = Command::new("icacls")
+            .arg(exe_dir)
+            .args(["/setintegritylevel", "(OI)(CI)Low", "/Q"])
             .output();
     }
 
@@ -621,9 +631,8 @@ fn launch_windows_appcontainer(
         JobObjectExtendedLimitInformation, SetInformationJobObject,
         JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOB_OBJECT_UILIMIT_DESKTOP, JOB_OBJECT_UILIMIT_DISPLAYSETTINGS,
-        JOB_OBJECT_UILIMIT_EXITWINDOWS, JOB_OBJECT_UILIMIT_HANDLES,
-        JOB_OBJECT_UILIMIT_READCLIPBOARD, JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
+        JOB_OBJECT_UILIMIT_EXITWINDOWS, JOB_OBJECT_UILIMIT_READCLIPBOARD,
+        JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
     };
     use windows::Win32::System::Threading::{
         CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
@@ -673,25 +682,15 @@ fn launch_windows_appcontainer(
             let sid_str = String::from_utf16_lossy(std::slice::from_raw_parts(sid_str_pwstr.0, len));
             let _ = LocalFree(HLOCAL(sid_str_pwstr.0 as *mut _));
 
-            if !item.is_installer {
-                let _ = Command::new("icacls")
-                    .arg(&item.install_path)
-                    .args(["/remove:g", &format!("*{sid_str}"), "/Q"])
-                    .output();
-            }
-            let install_perm = if item.is_installer { "(OI)(CI)M" } else { "(OI)(CI)RX" };
+            // Allow Modify (M) on install_path and work_dir so games that write
+            // local saves, configs, or INI files beside their executable succeed.
+            let install_perm = "(OI)(CI)M";
             let _ = Command::new("icacls")
                 .arg(&item.install_path)
                 .args(["/grant", &format!("*{sid_str}:{install_perm}"), "/Q"])
                 .output();
 
             if work_dir != Path::new(&item.install_path) && work_dir.exists() {
-                if !item.is_installer {
-                    let _ = Command::new("icacls")
-                        .arg(work_dir)
-                        .args(["/remove:g", &format!("*{sid_str}"), "/Q"])
-                        .output();
-                }
                 let _ = Command::new("icacls")
                     .arg(work_dir)
                     .args(["/grant", &format!("*{sid_str}:{install_perm}"), "/Q"])
@@ -774,9 +773,6 @@ fn launch_windows_appcontainer(
         let ui_info = JOBOBJECT_BASIC_UI_RESTRICTIONS {
             UIRestrictionsClass: JOB_OBJECT_UILIMIT_READCLIPBOARD
                 | JOB_OBJECT_UILIMIT_WRITECLIPBOARD
-                | JOB_OBJECT_UILIMIT_HANDLES
-                | JOB_OBJECT_UILIMIT_DESKTOP
-                | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
                 | JOB_OBJECT_UILIMIT_EXITWINDOWS,
         };
         let ui_limits = SetInformationJobObject(
@@ -941,9 +937,8 @@ fn launch_windows_restricted(
         JobObjectExtendedLimitInformation, SetInformationJobObject,
         JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOB_OBJECT_UILIMIT_DESKTOP, JOB_OBJECT_UILIMIT_DISPLAYSETTINGS,
-        JOB_OBJECT_UILIMIT_EXITWINDOWS, JOB_OBJECT_UILIMIT_HANDLES,
-        JOB_OBJECT_UILIMIT_READCLIPBOARD, JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
+        JOB_OBJECT_UILIMIT_EXITWINDOWS, JOB_OBJECT_UILIMIT_READCLIPBOARD,
+        JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
     };
     use windows::Win32::System::Threading::{
         CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess, OpenProcessToken,
@@ -973,9 +968,6 @@ fn launch_windows_restricted(
         let ui_info = JOBOBJECT_BASIC_UI_RESTRICTIONS {
             UIRestrictionsClass: JOB_OBJECT_UILIMIT_READCLIPBOARD
                 | JOB_OBJECT_UILIMIT_WRITECLIPBOARD
-                | JOB_OBJECT_UILIMIT_HANDLES
-                | JOB_OBJECT_UILIMIT_DESKTOP
-                | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
                 | JOB_OBJECT_UILIMIT_EXITWINDOWS,
         };
         let ui_limits = SetInformationJobObject(
