@@ -856,9 +856,12 @@ async fn download_and_install_item(
     };
 
     if let Err(err) = extract_res {
-        let msg = if err.to_ascii_lowercase().contains("premature eof")
-            || err.to_ascii_lowercase().contains("unexpected eof")
-        {
+        let is_eof = err.to_ascii_lowercase().contains("premature eof")
+            || err.to_ascii_lowercase().contains("unexpected eof");
+        if is_eof {
+            let _ = fs::remove_file(&archive_path);
+        }
+        let msg = if is_eof {
             format!("{err} — El archivo descargado está incompleto o truncado; reintenta la descarga.")
         } else {
             err
@@ -1271,7 +1274,7 @@ async fn download_via_webview(
 
                     if !has_temp && bytes == last_bytes {
                         stable_ticks += 1;
-                        if stable_ticks >= 2 {
+                        if stable_ticks >= 50 {
                             if let Some(p) = requested_path_poll.lock().unwrap().clone() {
                                 if p.exists() && File::open(&p).is_ok() {
                                     let _ = win_for_close.close();
