@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { FolderOpen, Globe, HardDrive, Save } from 'lucide-react';
+import { Download, FolderOpen, Globe, HardDrive, RefreshCw, Save, Sparkles } from 'lucide-react';
 import { invokeCmd, openFileDialog } from '../lib/tauriBridge.js';
 import { LANGUAGES, useI18n } from '../lib/i18n.js';
 
@@ -13,6 +13,25 @@ export default function SettingsView({ settings, onSaved, onNotify }) {
     }
   );
   const [saving, setSaving] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateResult, setUpdateResult] = useState(null);
+
+  const checkUpdates = async () => {
+    setCheckingUpdate(true);
+    try {
+      const info = await invokeCmd('check_app_update');
+      setUpdateResult(info);
+      if (info?.updateAvailable) {
+        onNotify?.(`Nueva versión disponible: v${info.latestVersion}`, 'success');
+      } else {
+        onNotify?.('Ya tienes la última versión del launcher.', 'info');
+      }
+    } catch (err) {
+      onNotify?.(err?.message || String(err), 'error');
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
 
   useEffect(() => {
     if (settings) setForm(settings);
@@ -163,6 +182,36 @@ export default function SettingsView({ settings, onSaved, onNotify }) {
             <Save size={14} /> {saving ? 'Guardando...' : t('saveSettings')}
           </button>
         </div>
+
+        <section className="settings-section" style={{ marginTop: 4 }}>
+          <h2 className="settings-section-title">
+            <Sparkles size={15} color="#a78bfa" /> Releases y actualizaciones
+          </h2>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+            <div>
+              <div style={{ fontSize: 13.5, fontWeight: 700 }}>Hextapp Launcher v0.1.1</div>
+              <div className="subtitle" style={{ fontSize: 12 }}>
+                {updateResult?.updateAvailable
+                  ? `Nueva release disponible: v${updateResult.latestVersion}`
+                  : 'Comprueba nuevas versiones y mejoras del launcher.'}
+              </div>
+            </div>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button type="button" className="btn" disabled={checkingUpdate} onClick={checkUpdates}>
+                <RefreshCw size={14} /> {checkingUpdate ? 'Comprobando...' : 'Buscar actualizaciones'}
+              </button>
+              {updateResult?.updateAvailable && updateResult.downloadUrl && (
+                <button
+                  type="button"
+                  className="btn btn-success"
+                  onClick={() => invokeCmd('install_app_update', { downloadUrl: updateResult.downloadUrl })}
+                >
+                  <Download size={14} /> Instalar v{updateResult.latestVersion}
+                </button>
+              )}
+            </div>
+          </div>
+        </section>
       </form>
     </div>
   );

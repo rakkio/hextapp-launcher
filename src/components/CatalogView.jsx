@@ -21,6 +21,7 @@ import {
 import {
   fetchCatalog,
   fetchCategories,
+  fetchItemReleases,
   inferItemKind,
   resolveItemDownloadUrl,
 } from '../lib/graphql.js';
@@ -73,6 +74,7 @@ export default function CatalogView({
   const [heroItems, setHeroItems] = useState([]);
   const [heroIdx, setHeroIdx] = useState(0);
   const [selectedItem, setSelectedItem] = useState(null);
+  const [selectedReleases, setSelectedReleases] = useState([]);
   const [lightboxUrl, setLightboxUrl] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -128,6 +130,20 @@ export default function CatalogView({
       setLoading(false);
     }
   };
+
+  useEffect(() => {
+    if (!selectedItem?.slug) {
+      setSelectedReleases([]);
+      return;
+    }
+    let active = true;
+    fetchItemReleases(selectedItem.slug).then((vers) => {
+      if (active) setSelectedReleases(vers);
+    });
+    return () => {
+      active = false;
+    };
+  }, [selectedItem?.slug]);
 
   useEffect(() => {
     if (!selectedItem && !lightboxUrl) return undefined;
@@ -319,6 +335,35 @@ export default function CatalogView({
                 {selectedItem.description || selectedItem.shortDescription || t('gameNoDescription')}
               </p>
             </section>
+
+            {selectedReleases.length > 0 && (
+              <section className="detail-panel">
+                <h2 className="detail-panel-title">Releases y versiones ({selectedReleases.length})</h2>
+                <div className="release-list">
+                  {selectedReleases.map((rel, idx) => (
+                    <div className="release-item" key={`${rel.version || idx}-${idx}`}>
+                      <div className="release-header">
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                          <span className={`badge ${rel.isActive ? 'badge-ok' : ''}`}>
+                            v{rel.version || '1.0.0'}
+                          </span>
+                          {rel.isActive && <span className="badge badge-ok">Activa</span>}
+                          {rel.size && <span className="mini-chip">{rel.size}</span>}
+                        </div>
+                        {rel.releaseDate && (
+                          <span style={{ fontSize: 11.5, color: 'var(--muted)' }}>
+                            {formatCatalogDate(rel.releaseDate, lang)}
+                          </span>
+                        )}
+                      </div>
+                      {rel.changelog && (
+                        <p className="release-notes">{rel.changelog}</p>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
 
             {(selectedItem.systemRequirements?.minimum || selectedItem.systemRequirements?.recommended) && (
               <section className="detail-panel">
@@ -599,58 +644,50 @@ export default function CatalogView({
                   const installed = library.find((li) => li.id === item.id);
                   const { itemType, consoleSlug } = inferItemKind(item);
                   return (
-                    <article className="game-card" key={item.id}>
-                      <div
-                        className="game-cover-wrap"
-                        style={{ cursor: 'pointer' }}
-                        onClick={() => setSelectedItem(item)}
-                      >
+                    <article
+                      className="game-card"
+                      key={item.id}
+                      style={{ cursor: 'pointer' }}
+                      onClick={() => setSelectedItem(item)}
+                    >
+                      <div className="game-cover-wrap">
                         {item.coverImage && (
                           <img className="game-cover" src={item.coverImage} alt={item.name} loading="lazy" />
                         )}
                         <span className="game-tag-top">{item.platform || itemType.toUpperCase()}</span>
                       </div>
                       <div className="game-card-body">
-                        <h3
-                          className="game-title"
-                          style={{ cursor: 'pointer' }}
-                          title={item.name}
-                          onClick={() => setSelectedItem(item)}
-                        >
+                        <h3 className="game-title" title={item.name}>
                           {item.name}
                         </h3>
                         <div className="meta-row">
                           <span>{item.fileSize || '—'}</span>
                           <span>{(item.downloads || 0).toLocaleString(lang)} ↓</span>
                         </div>
-                        <div className="card-footer-actions">
-                          {installed ? (
-                            <button
-                              className="btn btn-success"
-                              style={{ flex: 1 }}
-                              onClick={() => onLaunch(installed)}
-                            >
-                              <Play size={13} /> Jugar
-                            </button>
-                          ) : (
-                            <button
-                              className="btn btn-primary"
-                              style={{ flex: 1 }}
-                              disabled={busyItemId === item.id}
-                              onClick={() => handleInstallClick(item, itemType, consoleSlug)}
-                            >
-                              <Download size={13} /> {busyItemId === item.id ? 'Preparando...' : 'Instalar'}
-                            </button>
-                          )}
+                        {installed ? (
                           <button
-                            type="button"
-                            className="btn lib-icon-btn"
-                            title={t('gameDetails')}
-                            onClick={() => setSelectedItem(item)}
+                            className="btn btn-success"
+                            style={{ width: '100%', marginTop: 4 }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onLaunch(installed);
+                            }}
                           >
-                            <Info size={14} />
+                            <Play size={13} /> Jugar
                           </button>
-                        </div>
+                        ) : (
+                          <button
+                            className="btn btn-primary"
+                            style={{ width: '100%', marginTop: 4 }}
+                            disabled={busyItemId === item.id}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleInstallClick(item, itemType, consoleSlug);
+                            }}
+                          >
+                            <Download size={13} /> {busyItemId === item.id ? 'Preparando...' : 'Instalar'}
+                          </button>
+                        )}
                       </div>
                     </article>
                   );
@@ -819,12 +856,13 @@ export default function CatalogView({
               const isBusy = busyItemId === item.id;
 
               return (
-                <div className="game-card" key={item.id}>
-                  <div
-                    className="game-cover-wrap"
-                    style={{ cursor: 'pointer' }}
-                    onClick={() => setSelectedItem(item)}
-                  >
+                <article
+                  className="game-card"
+                  key={item.id}
+                  style={{ cursor: 'pointer' }}
+                  onClick={() => setSelectedItem(item)}
+                >
+                  <div className="game-cover-wrap">
                     {item.coverImage ? (
                       <img className="game-cover" src={item.coverImage} alt={item.name} loading="lazy" />
                     ) : (
@@ -832,9 +870,6 @@ export default function CatalogView({
                         <Sparkles size={26} color="var(--accent)" />
                       </div>
                     )}
-                    <div className="game-cover-hover-pill">
-                      <Info size={12} /> Ver detalles
-                    </div>
                     <span className="game-tag-top">
                       {itemType === 'retro'
                         ? consoleSlug?.toUpperCase()
@@ -864,12 +899,7 @@ export default function CatalogView({
                   </div>
 
                   <div className="game-card-body">
-                    <h3
-                      className="game-title"
-                      title={item.name}
-                      style={{ cursor: 'pointer' }}
-                      onClick={() => setSelectedItem(item)}
-                    >
+                    <h3 className="game-title" title={item.name}>
                       {item.name}
                     </h3>
 
@@ -891,38 +921,33 @@ export default function CatalogView({
                       <span>{item.fileSize || item.currentSize || 'Nexus'}</span>
                     </div>
 
-                    <div className="card-footer-actions">
-                      {installed ? (
-                        <button
-                          className="btn btn-success"
-                          style={{ flex: 1 }}
-                          onClick={() => onLaunch(installed)}
-                        >
-                          <Play size={13} /> {installed.isInstaller ? 'Instalar Setup' : 'Jugar'}
-                        </button>
-                      ) : (
-                        <button
-                          className="btn btn-primary"
-                          style={{ flex: 1 }}
-                          disabled={isBusy}
-                          onClick={() => handleInstallClick(item, itemType, consoleSlug)}
-                        >
-                          <Download size={13} />
-                          {isBusy ? 'Instalando...' : 'Descargar'}
-                        </button>
-                      )}
+                    {installed ? (
                       <button
-                        type="button"
-                        className="btn lib-icon-btn"
-                        title={t('gameDetails')}
-                        aria-label={`${t('gameDetails')}: ${item.name}`}
-                        onClick={() => setSelectedItem(item)}
+                        className="btn btn-success"
+                        style={{ width: '100%', marginTop: 4 }}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onLaunch(installed);
+                        }}
                       >
-                        <Info size={14} />
+                        <Play size={13} /> {installed.isInstaller ? 'Instalar Setup' : 'Jugar'}
                       </button>
-                    </div>
+                    ) : (
+                      <button
+                        className="btn btn-primary"
+                        style={{ width: '100%', marginTop: 4 }}
+                        disabled={isBusy}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleInstallClick(item, itemType, consoleSlug);
+                        }}
+                      >
+                        <Download size={13} />
+                        {isBusy ? 'Instalando...' : 'Descargar'}
+                      </button>
+                    )}
                   </div>
-                </div>
+                </article>
               );
             })}
           </div>

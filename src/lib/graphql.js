@@ -1,6 +1,6 @@
 import { invokeCmd } from './tauriBridge.js';
 
-const GRAPHQL_URL = 'https://api.hextapp.com/graphql';
+const GRAPHQL_URL = import.meta.env.DEV ? '/graphql' : 'https://api.hextapp.com/graphql';
 
 const SEARCH_ITEMS_QUERY = `
   query LauncherCatalog(
@@ -32,22 +32,51 @@ const SEARCH_ITEMS_QUERY = `
         id
         name
         slug
+        description
         shortDescription
         contentType
         platform
         currentVersion
         currentSize
+        publisher
+        releaseDate
+        lastUpdated
+        genres
+        tags
         currentDownloadUrl
         downloadUrl
         downloads
         rating
+        reviewsCount
+        viewCount
         logo {
           url
+          alt
+        }
+        images {
+          url
+          alt
+          order
         }
         steam {
           header
           hero
           capsule
+        }
+        developer {
+          name
+        }
+        systemRequirements {
+          minimum
+          recommended
+        }
+        retro {
+          region
+          serial
+          romCount
+          emulates
+          verified
+          format
         }
         category {
           id
@@ -80,6 +109,10 @@ const ITEM_DETAIL_QUERY = `
       currentDownloadUrl
       downloadUrl
       versions {
+        version
+        size
+        releaseDate
+        changelog
         isActive
         downloadLinks {
           primary {
@@ -203,6 +236,16 @@ export async function fetchCatalog({
       downloadUrl: it.currentDownloadUrl || it.downloadUrl || null,
     })),
   };
+}
+
+export async function fetchItemReleases(slug) {
+  if (!slug) return [];
+  try {
+    const data = await runGraphql(ITEM_DETAIL_QUERY, { slug });
+    return data?.item?.versions || [];
+  } catch {
+    return [];
+  }
 }
 
 export async function resolveItemDownloadUrl(item) {
