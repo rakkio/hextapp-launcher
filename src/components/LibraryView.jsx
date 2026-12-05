@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { invokeCmd, openFileDialog, saveFileDialog } from '../lib/tauriBridge.js';
 import { useI18n } from '../lib/i18n.js';
+import SecurityBadgeCard from './SecurityBadgeCard.jsx';
 
 function exeBasename(path) {
   if (!path) return '';
@@ -484,6 +485,9 @@ export default function LibraryView({ library, onLaunch, onRefresh, onNavigate, 
         <div className="modal-backdrop" onClick={() => setShieldFor(null)}>
           <div className="modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 520 }}>
             <h3 style={{ marginTop: 0 }}>Aislamiento avanzado — {shieldFor.title}</h3>
+            <div style={{ marginBottom: 12 }}>
+              <SecurityBadgeCard item={shieldFor} onNotify={onNotify} />
+            </div>
             <p className="subtitle" style={{ fontSize: 12, marginBottom: 12 }}>
               Protege tus archivos, cuentas y PC de robos y ransomware. No protege contra un exploit del sistema o de los drivers.
             </p>

@@ -1,6 +1,7 @@
 mod android_container;
 mod detector;
 mod emulators;
+pub mod manifest_verifier;
 pub mod models;
 mod nexus_extractor;
 pub mod pc_sandbox;
@@ -1730,6 +1731,11 @@ pub fn run() {
             install_emulator,
             import_bios_file,
             remove_library_item,
+            manifest_verifier::verify_chunk_sha256,
+            manifest_verifier::verify_install_manifest,
+            manifest_verifier::fetch_remote_manifest,
+            manifest_verifier::fetch_remote_security_badge,
+            manifest_verifier::report_dead_http_mirror,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Hextapp Launcher");
