@@ -1,22 +1,25 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Bell,
+  CheckCircle2,
   Compass,
   Download,
-  Flame,
   Gamepad2,
   Home,
+  Info,
   Library,
   Maximize2,
   Minimize2,
   Moon,
-  Rocket,
   Search,
   Settings,
   Smartphone,
   Sun,
   TrendingUp,
   User,
+  X,
+  XCircle,
 } from 'lucide-react';
 import CatalogView from './components/CatalogView.jsx';
 import LibraryView from './components/LibraryView.jsx';
@@ -49,8 +52,23 @@ export default function App() {
   const [authModalMode, setAuthModalMode] = useState(null); // null | 'login' | 'register'
   const [updateInfo, setUpdateInfo] = useState(null);
   const [updatingApp, setUpdatingApp] = useState(false);
-  const [launchNotice, setLaunchNotice] = useState(null);
   const [earlyExitPrompt, setEarlyExitPrompt] = useState(null);
+  const [toasts, setToasts] = useState([]);
+  const searchInputRef = useRef(null);
+
+  const pushToast = useCallback((message, type = 'info', duration = 4500) => {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    setToasts((prev) => [...prev.slice(-3), { id, message, type }]);
+    if (duration > 0) {
+      setTimeout(() => {
+        setToasts((prev) => prev.filter((item) => item.id !== id));
+      }, duration);
+    }
+  }, []);
+
+  const dismissToast = useCallback((id) => {
+    setToasts((prev) => prev.filter((item) => item.id !== id));
+  }, []);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-arcade', arcadeMode ? 'true' : 'false');
@@ -61,6 +79,12 @@ export default function App() {
 
   useEffect(() => {
     const onKeyDown = (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+        return;
+      }
       if (e.key === 'F11') {
         e.preventDefault();
         setArcadeMode((v) => !v);
@@ -180,17 +204,17 @@ export default function App() {
         setTab('android');
       }
       const res = await invokeCmd('launch_game', { itemId: item.id });
-      if (res && (res.warnings?.length || res.backendUsed)) {
-        setLaunchNotice({
-          title: item.title,
-          backend: res.backendUsed,
-          mode: res.mode,
-          savesDir: res.savesDir,
-          warnings: res.warnings || [],
-        });
+      if (res && res.warnings?.length) {
+        pushToast(`${item.title}: ${res.warnings[0]}`, 'warning', 6000);
+      } else if (res?.backendUsed) {
+        pushToast(
+          `${item.title} iniciado (${res.backendUsed} · ${res.mode === 'multi' ? 'online' : 'offline'})`,
+          'success',
+          3200
+        );
       }
     } catch (err) {
-      alert(err?.message || String(err));
+      pushToast(err?.message || String(err), 'error', 6500);
     }
   };
 
@@ -199,8 +223,9 @@ export default function App() {
     try {
       await invokeCmd('install_emulator', { emulatorId });
       await refreshState();
+      pushToast(`Emulador ${emulatorId} instalado correctamente.`, 'success');
     } catch (err) {
-      alert(err.message);
+      pushToast(err?.message || String(err), 'error', 6000);
     } finally {
       setBusyId(null);
     }
@@ -208,10 +233,8 @@ export default function App() {
 
   const handleSearchSubmit = (e) => {
     e.preventDefault();
-    setActiveSearch(searchInput);
-    if (tab !== 'home' && tab !== 'explore') {
-      setTab('explore');
-    }
+    setActiveSearch(searchInput.trim());
+    setTab('explore');
   };
 
   if (arcadeMode) {
@@ -227,17 +250,22 @@ export default function App() {
     );
   }
 
+  const activeDownloadsCount = Object.values(tasks).filter(
+    (tk) => tk.stage === 'downloading' || tk.stage === 'extracting'
+  ).length;
+
   return (
     <div className="app-shell">
       <aside className="sidebar">
-        <div className="brand" style={{ justifyContent: 'center', padding: '8px 0 12px' }}>
+        <div className="brand">
           <img
             src="/logo.png"
             alt="Hextapp"
-            style={{ width: '100%', maxHeight: 107, objectFit: 'contain', display: 'block' }}
+            style={{ width: '100%', maxHeight: 54, objectFit: 'contain', display: 'block' }}
           />
         </div>
 
+        <div className="nav-section-label">Principal</div>
         <button className={`nav-btn ${tab === 'home' ? 'active' : ''}`} onClick={() => setTab('home')}>
           <span className="nav-btn-left">
             <Home size={16} /> {t('navHome')}
@@ -252,13 +280,17 @@ export default function App() {
           <span className="nav-btn-left">
             <Library size={16} /> {t('navLibrary')}
           </span>
-          <span className="nav-pill">{library.length}</span>
+          {library.length > 0 && <span className="nav-pill">{library.length}</span>}
         </button>
+
+        <div className="nav-section-label">Sistema</div>
         <button className={`nav-btn ${tab === 'emulators' ? 'active' : ''}`} onClick={() => setTab('emulators')}>
           <span className="nav-btn-left">
             <Gamepad2 size={16} /> {t('navEmulators')}
           </span>
-          <span className="nav-pill">{emulators.filter((e) => e.installed).length}</span>
+          {emulators.filter((e) => e.installed).length > 0 && (
+            <span className="nav-pill">{emulators.filter((e) => e.installed).length}</span>
+          )}
         </button>
         <button className={`nav-btn ${tab === 'android' ? 'active' : ''}`} onClick={() => setTab('android')}>
           <span className="nav-btn-left">
@@ -269,9 +301,9 @@ export default function App() {
           <span className="nav-btn-left">
             <Download size={16} /> {t('navDownloads')}
           </span>
-          <span className="nav-pill">
-            {Object.values(tasks).filter((tk) => tk.stage === 'downloading' || tk.stage === 'extracting').length}
-          </span>
+          {activeDownloadsCount > 0 && (
+            <span className="nav-pill nav-pill-active">{activeDownloadsCount}</span>
+          )}
         </button>
         <button className={`nav-btn ${tab === 'settings' ? 'active' : ''}`} onClick={() => setTab('settings')}>
           <span className="nav-btn-left">
@@ -322,10 +354,26 @@ export default function App() {
           <form className="topbar-search" onSubmit={handleSearchSubmit}>
             <Search size={15} />
             <input
+              ref={searchInputRef}
               placeholder={t('searchPlaceholder')}
               value={searchInput}
               onChange={(e) => setSearchInput(e.target.value)}
             />
+            {searchInput || activeSearch ? (
+              <button
+                className="topbar-search-clear"
+                type="button"
+                aria-label={t('clear')}
+                onClick={() => {
+                  setSearchInput('');
+                  setActiveSearch('');
+                }}
+              >
+                <X size={14} />
+              </button>
+            ) : (
+              <span className="kbd-hint">Ctrl K</span>
+            )}
           </form>
 
           <div className="topbar-actions">
@@ -471,47 +519,17 @@ export default function App() {
                 </div>
               </div>
             )}
-            {launchNotice && (
-              <div
-                className="card"
-                style={{
-                  padding: '10px 14px',
-                  marginBottom: 14,
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'flex-start',
-                  gap: 12,
-                  borderColor: launchNotice.warnings.length ? '#f59e0b' : 'var(--accent)',
-                }}
-              >
-                <div style={{ fontSize: 12 }}>
-                  <strong>{launchNotice.title}</strong> — ejecutado con{' '}
-                  <code>{launchNotice.backend}</code> ({launchNotice.mode}). Saves:{' '}
-                  <code style={{ wordBreak: 'break-all' }}>{launchNotice.savesDir}</code>
-                  {launchNotice.warnings.map((w, idx) => (
-                    <div key={idx} style={{ color: '#f59e0b', marginTop: 4 }}>
-                      ⚠ {w}
-                    </div>
-                  ))}
-                </div>
-                <button
-                  className="btn"
-                  style={{ padding: '3px 8px', fontSize: 11 }}
-                  onClick={() => setLaunchNotice(null)}
-                >
-                  Cerrar
-                </button>
-              </div>
-            )}
             {(tab === 'home' || tab === 'explore') && (
               <CatalogView
                 library={library}
                 searchQuery={activeSearch}
-                onSearchChange={(q) => {
-                  setSearchInput(q);
-                  setActiveSearch(q);
-                }}
                 showHero={tab === 'home'}
+                onClearSearch={() => {
+                  setSearchInput('');
+                  setActiveSearch('');
+                }}
+                onNavigate={setTab}
+                onNotify={pushToast}
                 busyItemId={busyId}
                 onInstall={handleInstallItem}
                 onLaunch={handleLaunchItem}
@@ -522,6 +540,8 @@ export default function App() {
                 library={library}
                 onLaunch={handleLaunchItem}
                 onRefresh={refreshState}
+                onNavigate={setTab}
+                onNotify={pushToast}
               />
             )}
             {tab === 'emulators' && (
@@ -530,12 +550,15 @@ export default function App() {
                 busyId={busyId}
                 onInstallEmulator={handleInstallEmulator}
                 onRefresh={refreshState}
+                onNotify={pushToast}
               />
             )}
             {tab === 'android' && <AndroidPlayerView />}
             {tab === 'downloads' && (
               <DownloadsView
                 tasks={tasks}
+                onNavigate={setTab}
+                onNotify={pushToast}
                 onClearFinished={() =>
                   setTasks((prev) => {
                     const next = {};
@@ -548,36 +571,36 @@ export default function App() {
               />
             )}
             {tab === 'settings' && (
-              <SettingsView settings={settings} onSaved={refreshState} />
+              <SettingsView settings={settings} onSaved={refreshState} onNotify={pushToast} />
             )}
           </div>
 
-          {(tab === 'home' || tab === 'explore') && (
+          {tab === 'home' && (
             <aside className="right-rail">
               <div className="rail-card">
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
                   <span style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 700, fontSize: 13.5 }}>
-                    <TrendingUp size={15} color="#a78bfa" /> Top Juegos
+                    <TrendingUp size={15} color="#a78bfa" /> {t('sortPopular')}
                   </span>
                   <button
                     className="btn"
                     style={{ padding: '4px 8px', fontSize: 11 }}
                     onClick={() => setTab('explore')}
                   >
-                    Ver todos →
+                    {t('navExplore')} →
                   </button>
                 </div>
 
                 {topGames.map((g, idx) => (
-                  <div
+                  <button
+                    type="button"
                     className="top-game-row"
                     key={g.id}
-                    onClick={async () => {
-                      const url = await resolveItemDownloadUrl(g);
-                      if (url) {
-                        const { itemType, consoleSlug } = inferItemKind(g);
-                        handleInstallItem({ ...g, downloadUrl: url }, itemType, consoleSlug);
-                      }
+                    aria-label={`${t('navExplore')}: ${g.name}`}
+                    onClick={() => {
+                      setSearchInput(g.name);
+                      setActiveSearch(g.name);
+                      setTab('explore');
                     }}
                   >
                     <span className="top-rank">{idx + 1}</span>
@@ -591,11 +614,11 @@ export default function App() {
                         {g.name}
                       </div>
                       <div style={{ fontSize: 11, color: 'var(--muted)' }}>
-                        {(g.downloads || 0).toLocaleString()} descargas
+                        {(g.downloads || 0).toLocaleString()} {t('topDownloads')}
                       </div>
                     </div>
-                    <Download size={13} color="var(--muted)" />
-                  </div>
+                    <Search size={13} color="var(--muted)" />
+                  </button>
                 ))}
               </div>
 
@@ -628,8 +651,35 @@ export default function App() {
           onSuccess={(u) => {
             setAuthUser(u);
             setAuthModalMode(null);
+            pushToast(`Bienvenido, ${u.name || u.username}`, 'success');
           }}
         />
+      )}
+      {toasts.length > 0 && (
+        <div className="toast-stack" role="status" aria-live="polite">
+          {toasts.map((toast) => (
+            <div key={toast.id} className={`toast-item toast-${toast.type}`}>
+              {toast.type === 'error' ? (
+                <XCircle size={16} color="#ef4444" style={{ flexShrink: 0, marginTop: 1 }} />
+              ) : toast.type === 'warning' ? (
+                <AlertTriangle size={16} color="#f59e0b" style={{ flexShrink: 0, marginTop: 1 }} />
+              ) : toast.type === 'success' ? (
+                <CheckCircle2 size={16} color="#10b981" style={{ flexShrink: 0, marginTop: 1 }} />
+              ) : (
+                <Info size={16} color="#a78bfa" style={{ flexShrink: 0, marginTop: 1 }} />
+              )}
+              <span style={{ flex: 1 }}>{toast.message}</span>
+              <button
+                type="button"
+                className="toast-close"
+                aria-label="Cerrar notificación"
+                onClick={() => dismissToast(toast.id)}
+              >
+                <X size={14} />
+              </button>
+            </div>
+          ))}
+        </div>
       )}
     </div>
   );

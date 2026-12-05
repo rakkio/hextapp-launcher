@@ -1,7 +1,13 @@
 import React, { useEffect, useState } from 'react';
-import { FolderCog, Globe, Play, Shield, Trash2 } from 'lucide-react';
+import { Compass, FileCode2, FolderCog, Gamepad2, Globe, Play, Shield, Trash2 } from 'lucide-react';
 import { invokeCmd } from '../lib/tauriBridge.js';
 import { useI18n } from '../lib/i18n.js';
+
+function exeBasename(path) {
+  if (!path) return '';
+  const parts = String(path).split(/[/\\]/);
+  return parts[parts.length - 1] || path;
+}
 
 const DEFAULT_ISOLATION = {
   backend: 'restricted',
@@ -10,7 +16,7 @@ const DEFAULT_ISOLATION = {
   maxProcesses: 64,
 };
 
-export default function LibraryView({ library, onLaunch, onRefresh }) {
+export default function LibraryView({ library, onLaunch, onRefresh, onNavigate, onNotify }) {
   const { t } = useI18n();
   const [pickingFor, setPickingFor] = useState(null);
   const [candidates, setCandidates] = useState([]);
@@ -110,7 +116,7 @@ export default function LibraryView({ library, onLaunch, onRefresh }) {
       setCandidates(list);
       setPickingFor(item);
     } catch (err) {
-      alert(err.message);
+      onNotify?.(err?.message || String(err), 'error');
     }
   };
 
@@ -132,7 +138,7 @@ export default function LibraryView({ library, onLaunch, onRefresh }) {
       setCandidates(list);
       onRefresh();
     } catch (err) {
-      alert(err?.message || String(err));
+      onNotify?.(err?.message || String(err), 'error');
     } finally {
       setExtractingIso(false);
     }
@@ -140,6 +146,7 @@ export default function LibraryView({ library, onLaunch, onRefresh }) {
 
   const removeItem = async (item) => {
     await invokeCmd('remove_library_item', { itemId: item.id, deleteFiles: true });
+    onNotify?.(`${item.title} eliminado de tu biblioteca.`, 'info');
     onRefresh();
   };
 
@@ -186,88 +193,121 @@ export default function LibraryView({ library, onLaunch, onRefresh }) {
       </div>
 
       {library.length === 0 ? (
-        <div className="card" style={{ padding: 28, textAlign: 'center' }}>
-          <p className="subtitle">{t('libraryEmpty')}</p>
+        <div className="dl-empty">
+          <div className="dl-empty-icon">
+            <Gamepad2 size={24} />
+          </div>
+          <strong style={{ fontSize: 15 }}>Tu biblioteca está vacía</strong>
+          <p className="subtitle" style={{ maxWidth: 380, margin: 0 }}>{t('libraryEmpty')}</p>
+          {onNavigate && (
+            <button className="btn btn-primary" style={{ marginTop: 8 }} onClick={() => onNavigate('explore')}>
+              <Compass size={14} /> Explorar catálogo
+            </button>
+          )}
         </div>
       ) : filteredLibrary.length === 0 ? (
-        <div className="card" style={{ padding: 28, textAlign: 'center' }}>
-          <p className="subtitle">No hay juegos que coincidan con el filtro.</p>
+        <div className="dl-empty">
+          <p className="subtitle" style={{ margin: 0 }}>No hay juegos que coincidan con el filtro.</p>
+          <button
+            className="btn"
+            style={{ marginTop: 6 }}
+            onClick={() => {
+              setFilterType('all');
+              setFilterQuery('');
+            }}
+          >
+            Limpiar filtros
+          </button>
         </div>
       ) : (
         <div className="grid">
-          {filteredLibrary.map((item) => (
-            <div className="card" key={item.id}>
-              {item.coverUrl && <img className="card-cover" src={item.coverUrl} alt={item.title} />}
-              <div className="card-body">
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                  <span className="badge">
-                    {item.itemType === 'retro'
-                      ? `RETRO · ${item.consoleSlug}`
-                      : item.itemType === 'android'
-                      ? 'ANDROID'
-                      : 'PC'}
-                  </span>
-                  {item.status === 'needs_exe_selection' && (
-                    <span className="badge badge-warn">Verify .exe</span>
+          {filteredLibrary.map((item) => {
+            const backend = item.isolation?.backend || 'restricted';
+            const mode = item.isolation?.mode || 'single';
+            const sandboxLabel =
+              backend === 'vm'
+                ? 'VM'
+                : backend === 'appcontainer'
+                ? 'AppContainer'
+                : mode === 'multi'
+                ? 'Sandbox · Online'
+                : 'Sandbox';
+            return (
+              <div className="lib-card" key={item.id}>
+                <div className="lib-cover-wrap">
+                  {item.coverUrl ? (
+                    <img className="lib-cover-img" src={item.coverUrl} alt={item.title} loading="lazy" />
+                  ) : (
+                    <div className="lib-cover-placeholder">
+                      <Gamepad2 size={32} />
+                    </div>
                   )}
-                  {item.itemType === 'pc' && (
+                  <div className="lib-cover-badges">
                     <span
-                      className={`badge ${
-                        item.isolation?.backend === 'restricted' ? 'badge-warn' : ''
-                      }`}
+                      className="badge"
+                      style={{ background: 'rgba(7, 7, 13, 0.78)', color: '#fff', backdropFilter: 'blur(8px)' }}
                     >
-                      {item.isolation?.backend === 'vm'
-                        ? (item.isolation?.mode || 'single') === 'single'
-                          ? 'VM · Aislado'
-                          : 'VM · Online'
-                        : item.isolation?.backend === 'restricted'
-                        ? (item.isolation?.mode || 'single') === 'single'
-                          ? 'Restringido · menor aislamiento'
-                          : 'Restringido · Online'
-                        : (item.isolation?.mode || 'single') === 'single'
-                        ? 'AppContainer · Aislado'
-                        : 'AppContainer · Online'}
+                      {item.itemType === 'retro'
+                        ? `RETRO · ${item.consoleSlug}`
+                        : item.itemType === 'android'
+                        ? 'ANDROID'
+                        : 'PC'}
                     </span>
-                  )}
+                    {item.status === 'needs_exe_selection' ? (
+                      <span className="badge badge-warn" style={{ backdropFilter: 'blur(8px)' }}>
+                        Elegir .exe
+                      </span>
+                    ) : (
+                      item.itemType === 'pc' && (
+                        <span
+                          className="badge"
+                          style={{ background: 'rgba(7, 7, 13, 0.72)', color: '#c4b5fd', backdropFilter: 'blur(8px)' }}
+                        >
+                          <Shield size={11} /> {sandboxLabel}
+                        </span>
+                      )
+                    )}
+                  </div>
                 </div>
-                <h3 className="card-title">{item.title}</h3>
-                <p className="subtitle" style={{ fontSize: 12, wordBreak: 'break-all' }}>
-                  {item.executablePath || t('noExeSelected')}
-                </p>
-                <div style={{ marginTop: 'auto', display: 'flex', flexDirection: 'column', gap: 8, paddingTop: 6 }}>
-                  <div style={{ display: 'flex', gap: 8 }}>
+                <div className="card-body">
+                  <h3 className="card-title" title={item.title} style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                    {item.title}
+                  </h3>
+                  <div className="lib-exe-chip" title={item.executablePath || t('noExeSelected')}>
+                    <FileCode2 size={12} style={{ flexShrink: 0 }} />
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                      {item.executablePath ? exeBasename(item.executablePath) : t('noExeSelected')}
+                    </span>
+                  </div>
+                  <div className="lib-actions-row">
                     <button
                       className="btn btn-success"
                       style={{ flex: 1 }}
                       onClick={() => launchWithMode(item, 'single')}
                     >
-                      <Play size={14} /> {item.isInstaller ? t('runSetup') : 'Jugar (offline)'}
+                      <Play size={14} /> {item.isInstaller ? t('runSetup') : 'Jugar'}
                     </button>
                     {item.itemType === 'pc' && !item.isInstaller && (
                       <button
-                        className="btn"
+                        className="btn lib-icon-btn"
                         title="Jugar online (permite internet, mantiene archivos y LAN bloqueados)"
                         onClick={() => launchWithMode(item, 'multi')}
                       >
-                        <Globe size={14} /> Online
+                        <Globe size={14} />
                       </button>
                     )}
-                  </div>
-                  <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
                     {item.itemType === 'pc' && (
                       <>
                         <button
-                          className="btn"
-                          style={{ flex: 1, padding: '6px 10px', fontSize: 11.5 }}
-                          title="Aislamiento y permisos"
+                          className="btn lib-icon-btn"
+                          title="Seguridad y aislamiento"
                           onClick={() => openIsolationModal(item)}
                         >
-                          <Shield size={13} /> Seguridad
+                          <Shield size={14} />
                         </button>
                         <button
-                          className="btn"
-                          style={{ padding: '6px 10px' }}
-                          title="Change executable"
+                          className="btn lib-icon-btn"
+                          title="Cambiar ejecutable (.exe)"
                           onClick={() => openExePicker(item)}
                         >
                           <FolderCog size={14} />
@@ -275,9 +315,8 @@ export default function LibraryView({ library, onLaunch, onRefresh }) {
                       </>
                     )}
                     <button
-                      className="btn btn-danger"
-                      style={{ padding: '6px 10px' }}
-                      title="Uninstall"
+                      className="btn btn-danger lib-icon-btn"
+                      title="Desinstalar"
                       onClick={() => removeItem(item)}
                     >
                       <Trash2 size={14} />
@@ -285,8 +324,8 @@ export default function LibraryView({ library, onLaunch, onRefresh }) {
                   </div>
                 </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 
