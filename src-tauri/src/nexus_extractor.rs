@@ -140,11 +140,14 @@ pub fn extract_archive(archive_path: &Path, output_dir: &Path) -> Result<Vec<Pat
 }
 
 fn extract_iso(iso_path: &Path, output_dir: &Path) -> Result<Vec<PathBuf>, String> {
-    let out = std::process::Command::new("tar")
-        .arg("-xf")
-        .arg(iso_path)
-        .arg("-C")
-        .arg(output_dir)
+    let mut cmd = std::process::Command::new("tar");
+    cmd.arg("-xf").arg(iso_path).arg("-C").arg(output_dir);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd
         .output()
         .map_err(|e| format!("Failed to invoke tar for ISO extraction: {e}"))?;
     if !out.status.success() {

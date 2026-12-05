@@ -5,12 +5,43 @@ use crate::models::{
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Instant;
+
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+
+/// Spawns helper CLI commands (`icacls`, `netsh`) with `CREATE_NO_WINDOW`
+/// so Windows never flashes black CMD windows on the desktop.
+fn cmd_hidden<S: AsRef<OsStr>>(program: S) -> Command {
+    let mut cmd = Command::new(program);
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+#[cfg(target_os = "windows")]
+fn build_sorted_env_block(clean_env: &HashMap<String, String>) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut pairs: Vec<(&String, &String)> = clean_env.iter().collect();
+    // Win32 CreateProcessW / CreateProcessAsUserW requires case-insensitive sorted keys.
+    pairs.sort_by(|(a, _), (b, _)| a.to_ascii_uppercase().cmp(&b.to_ascii_uppercase()));
+    let mut env_block: Vec<u16> = Vec::new();
+    for (k, v) in pairs {
+        env_block.extend(OsStr::new(&format!("{k}={v}")).encode_wide());
+        env_block.push(0);
+    }
+    env_block.push(0);
+    env_block
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -189,6 +220,9 @@ pub fn build_clean_env(
     env.insert("PUBLIC".to_string(), public_dir);
     env.insert("TEMP".to_string(), temp.clone());
     env.insert("TMP".to_string(), temp);
+    // Force installers/games with requireAdministrator manifests to run inside our
+    // Low-Integrity sandbox without requesting UAC elevation (prevents Error 740).
+    env.insert("__COMPAT_LAYER".to_string(), "RunAsInvoker".to_string());
     env.insert("HEXTAPP_SANDBOX".to_string(), "1".to_string());
     env.insert(
         "HEXTAPP_SAVES_DIR".to_string(),
@@ -222,10 +256,10 @@ fn apply_firewall_policy(
     let exe_str = exe_path.to_string_lossy().to_string();
 
     // Remove previous rules for this item first (ignore errors if not present)
-    let _ = Command::new("netsh")
+    let _ = cmd_hidden("netsh")
         .args(["advfirewall", "firewall", "delete", "rule", &format!("name={out_rule}")])
         .output();
-    let _ = Command::new("netsh")
+    let _ = cmd_hidden("netsh")
         .args(["advfirewall", "firewall", "delete", &format!("name={in_rule}")])
         .output();
 
@@ -234,7 +268,7 @@ fn apply_firewall_policy(
         GameMode::Multi => "allow",
     };
 
-    let out_res = Command::new("netsh")
+    let out_res = cmd_hidden("netsh")
         .args([
             "advfirewall",
             "firewall",
@@ -256,7 +290,7 @@ fn apply_firewall_policy(
         "block"
     };
 
-    let in_res = Command::new("netsh")
+    let in_res = cmd_hidden("netsh")
         .args([
             "advfirewall",
             "firewall",
@@ -294,7 +328,7 @@ pub fn cleanup_orphan_firewall_rules(item_ids: &[String]) {
             .collect();
         for suffix in ["Out", "In"] {
             let rule = format!("HextappSandbox_{safe_id}_{suffix}");
-            let _ = Command::new("netsh")
+            let _ = cmd_hidden("netsh")
                 .args(["advfirewall", "firewall", "delete", "rule", &format!("name={rule}")])
                 .output();
         }
@@ -337,24 +371,24 @@ fn apply_sandbox_acls(
     // Allow Modify (M) + Low Integrity on install_path/exe_dir so games that store
     // local saves, configs, or INI files beside their executable can save properly.
     let install_grant = "*S-1-5-32-545:(OI)(CI)M";
-    let res_install = Command::new("icacls")
+    let res_install = cmd_hidden("icacls")
         .arg(install_path)
         .args(["/grant", install_grant, "/Q"])
         .output();
     if !matches!(res_install, Ok(o) if o.status.success()) {
         warnings.push("No se pudo aplicar ACL a la carpeta de instalación.".to_string());
     }
-    let _ = Command::new("icacls")
+    let _ = cmd_hidden("icacls")
         .arg(install_path)
         .args(["/setintegritylevel", "(OI)(CI)Low", "/Q"])
         .output();
 
     if exe_dir != install_path && exe_dir.exists() {
-        let _ = Command::new("icacls")
+        let _ = cmd_hidden("icacls")
             .arg(exe_dir)
             .args(["/grant", install_grant, "/Q"])
             .output();
-        let _ = Command::new("icacls")
+        let _ = cmd_hidden("icacls")
             .arg(exe_dir)
             .args(["/setintegritylevel", "(OI)(CI)Low", "/Q"])
             .output();
@@ -363,11 +397,11 @@ fn apply_sandbox_acls(
     if is_installer {
         let target_dir = default_installer_target_dir(title);
         if fs::create_dir_all(&target_dir).is_ok() {
-            let _ = Command::new("icacls")
+            let _ = cmd_hidden("icacls")
                 .arg(&target_dir)
                 .args(["/grant", "*S-1-5-32-545:(OI)(CI)F", "/Q"])
                 .output();
-            let _ = Command::new("icacls")
+            let _ = cmd_hidden("icacls")
                 .arg(&target_dir)
                 .args(["/setintegritylevel", "(OI)(CI)Low", "/Q"])
                 .output();
@@ -380,21 +414,21 @@ fn apply_sandbox_acls(
         .collect();
 
     for dir in writable_dirs {
-        let res = Command::new("icacls")
+        let res = cmd_hidden("icacls")
             .arg(dir)
             .args(["/grant", "*S-1-5-32-545:(OI)(CI)F", "/Q"])
             .output();
         if !matches!(res, Ok(o) if o.status.success()) {
             warnings.push(format!("No se pudo aplicar ACL de escritura en {}", dir.display()));
         }
-        let _ = Command::new("icacls")
+        let _ = cmd_hidden("icacls")
             .arg(dir)
             .args(["/setintegritylevel", "(OI)(CI)Low", "/Q"])
             .output();
     }
 
     if is_installer {
-        let _ = Command::new("icacls")
+        let _ = cmd_hidden("icacls")
             .arg(install_path)
             .args(["/setintegritylevel", "(OI)(CI)Low", "/Q"])
             .output();
@@ -417,15 +451,15 @@ pub fn harden_install_dir(install_path: &Path, exe_dir: Option<&Path>) {
         }
     }
     for dir in dirs {
-        let _ = Command::new("icacls")
+        let _ = cmd_hidden("icacls")
             .arg(dir)
             .args(["/remove:g", "*S-1-5-32-545", "/Q"])
             .output();
-        let _ = Command::new("icacls")
+        let _ = cmd_hidden("icacls")
             .arg(dir)
             .args(["/grant", "*S-1-5-32-545:(OI)(CI)RX", "/Q"])
             .output();
-        let _ = Command::new("icacls")
+        let _ = cmd_hidden("icacls")
             .arg(dir)
             .args(["/setintegritylevel", "(OI)(CI)Medium", "/Q"])
             .output();
@@ -717,13 +751,13 @@ fn launch_windows_appcontainer(
             // Allow Modify (M) on install_path and work_dir so games that write
             // local saves, configs, or INI files beside their executable succeed.
             let install_perm = "(OI)(CI)M";
-            let _ = Command::new("icacls")
+            let _ = cmd_hidden("icacls")
                 .arg(&item.install_path)
                 .args(["/grant", &format!("*{sid_str}:{install_perm}"), "/Q"])
                 .output();
 
             if work_dir != Path::new(&item.install_path) && work_dir.exists() {
-                let _ = Command::new("icacls")
+                let _ = cmd_hidden("icacls")
                     .arg(work_dir)
                     .args(["/grant", &format!("*{sid_str}:{install_perm}"), "/Q"])
                     .output();
@@ -732,7 +766,7 @@ fn launch_windows_appcontainer(
             if item.is_installer {
                 let target_dir = default_installer_target_dir(&item.title);
                 if fs::create_dir_all(&target_dir).is_ok() {
-                    let _ = Command::new("icacls")
+                    let _ = cmd_hidden("icacls")
                         .arg(&target_dir)
                         .args(["/grant", &format!("*{sid_str}:(OI)(CI)F"), "/Q"])
                         .output();
@@ -744,7 +778,7 @@ fn launch_windows_appcontainer(
                 .chain(std::iter::once(ephemeral_dir))
                 .chain(session_dir)
             {
-                let _ = Command::new("icacls")
+                let _ = cmd_hidden("icacls")
                     .arg(dir)
                     .args(["/grant", &rw_grant, "/Q"])
                     .output();
@@ -859,12 +893,7 @@ fn launch_windows_appcontainer(
             .chain(std::iter::once(0))
             .collect();
 
-        let mut env_block: Vec<u16> = Vec::new();
-        for (k, v) in clean_env {
-            env_block.extend(OsStr::new(&format!("{k}={v}")).encode_wide());
-            env_block.push(0);
-        }
-        env_block.push(0);
+        let env_block = build_sorted_env_block(clean_env);
 
         let mut desktop_w: Vec<u16> = OsStr::new("WinSta0\\Default")
             .encode_wide()
@@ -960,10 +989,9 @@ fn launch_windows_restricted(
     use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL, PSID};
     use windows::Win32::Security::Authorization::ConvertStringSidToSidW;
     use windows::Win32::Security::{
-        CreateRestrictedToken, GetLengthSid, GetTokenInformation, SetTokenInformation,
-        TokenIntegrityLevel, TokenLogonSid, DISABLE_MAX_PRIVILEGE, SID_AND_ATTRIBUTES,
-        TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_GROUPS,
-        TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+        CreateRestrictedToken, GetLengthSid, SetTokenInformation, TokenIntegrityLevel,
+        DISABLE_MAX_PRIVILEGE, SID_AND_ATTRIBUTES, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY,
+        TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
     };
     use windows::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicUIRestrictions,
@@ -975,7 +1003,7 @@ fn launch_windows_restricted(
     };
     use windows::Win32::System::Threading::{
         CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess, OpenProcessToken,
-        WaitForSingleObject, CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS, INFINITE,
+        WaitForSingleObject, CREATE_UNICODE_ENVIRONMENT, INFINITE,
         PROCESS_INFORMATION, STARTUPINFOW,
     };
 
@@ -1015,23 +1043,19 @@ fn launch_windows_restricted(
         }
 
         // 2. Build Restricted Token:
-        // - Deny-only for BUILTIN\Administrators (S-1-5-32-544)
-        // - RestrictingSids = [BUILTIN\Users (S-1-5-32-545), per-game SID] so %USERPROFILE% is unreadable
-        // - Low Integrity (S-1-16-4096) to block writes to Medium/High integrity locations
+        // - Deny-only for BUILTIN\Administrators (S-1-5-32-544) + DISABLE_MAX_PRIVILEGE
+        // - Low Integrity (S-1-16-4096) enforces kernel-level NO_WRITE_UP so the game
+        //   cannot modify Host OS, user documents, .ssh, browsers, autorun registry, or
+        //   other games (which are hardened to Medium/RX), while still allowing Unity
+        //   LocalAppDataLow saves and GPU/DirectX/HKCU reads.
         let mut current_token = HANDLE::default();
         let mut restricted_token = HANDLE::default();
         let mut low_integrity_applied = false;
 
         let mut admin_sid = PSID::default();
-        let mut users_sid = PSID::default();
-        let mut restricted_sid = PSID::default();
-        let mut everyone_sid = PSID::default();
         let mut low_sid = PSID::default();
 
-        let sids_ok = ConvertStringSidToSidW(w!("S-1-5-32-544"), &mut admin_sid).is_ok()
-            && ConvertStringSidToSidW(w!("S-1-5-32-545"), &mut users_sid).is_ok()
-            && ConvertStringSidToSidW(w!("S-1-5-12"), &mut restricted_sid).is_ok()
-            && ConvertStringSidToSidW(w!("S-1-1-0"), &mut everyone_sid).is_ok();
+        let sids_ok = ConvertStringSidToSidW(w!("S-1-5-32-544"), &mut admin_sid).is_ok();
 
         let token_ok = sids_ok
             && OpenProcessToken(
@@ -1045,51 +1069,12 @@ fn launch_windows_restricted(
                     Sid: admin_sid,
                     Attributes: 0,
                 }];
-                // Include BUILTIN\Users, RESTRICTED, Everyone, and TokenLogonSid so Windows
-                // subsystem DLLs initialize, while %USERPROFILE% (which only grants User/SYSTEM/Admins) stays blocked.
-                let mut logon_buf = vec![0u8; 256];
-                let mut ret_len = 0u32;
-                let mut restrict_sids = vec![
-                    SID_AND_ATTRIBUTES {
-                        Sid: users_sid,
-                        Attributes: 0,
-                    },
-                    SID_AND_ATTRIBUTES {
-                        Sid: restricted_sid,
-                        Attributes: 0,
-                    },
-                    SID_AND_ATTRIBUTES {
-                        Sid: everyone_sid,
-                        Attributes: 0,
-                    },
-                ];
-                match GetTokenInformation(
-                    current_token,
-                    TokenLogonSid,
-                    Some(logon_buf.as_mut_ptr() as *mut _),
-                    logon_buf.len() as u32,
-                    &mut ret_len,
-                ) {
-                    Ok(_) => {
-                        let groups = &*(logon_buf.as_ptr() as *const TOKEN_GROUPS);
-                        eprintln!("[pc_sandbox] TokenLogonSid GroupCount={}", groups.GroupCount);
-                        if groups.GroupCount > 0 {
-                            restrict_sids.push(SID_AND_ATTRIBUTES {
-                                Sid: groups.Groups[0].Sid,
-                                Attributes: 0,
-                            });
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("[pc_sandbox] GetTokenInformation(TokenLogonSid) failed: {e}");
-                    }
-                }
                 CreateRestrictedToken(
                     current_token,
                     DISABLE_MAX_PRIVILEGE,
                     Some(&disable_sids),
                     None,
-                    Some(&restrict_sids),
+                    None,
                     &mut restricted_token,
                 )
                 .is_ok()
@@ -1119,10 +1104,8 @@ fn launch_windows_restricted(
             let _ = LocalFree(HLOCAL(low_sid.0));
         }
 
-        for sid in [admin_sid, users_sid, restricted_sid, everyone_sid] {
-            if !sid.is_invalid() {
-                let _ = LocalFree(HLOCAL(sid.0));
-            }
+        if !admin_sid.is_invalid() {
+            let _ = LocalFree(HLOCAL(admin_sid.0));
         }
 
         if token_ok {
@@ -1136,12 +1119,7 @@ fn launch_windows_restricted(
                 .chain(std::iter::once(0))
                 .collect();
 
-            let mut env_block: Vec<u16> = Vec::new();
-            for (k, v) in clean_env {
-                env_block.extend(OsStr::new(&format!("{k}={v}")).encode_wide());
-                env_block.push(0);
-            }
-            env_block.push(0);
+            let env_block = build_sorted_env_block(clean_env);
 
             let mut desktop_w: Vec<u16> = OsStr::new("WinSta0\\Default")
                 .encode_wide()
@@ -1159,7 +1137,7 @@ fn launch_windows_restricted(
                 None,
                 None,
                 false,
-                CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS,
+                CREATE_UNICODE_ENVIRONMENT,
                 Some(env_block.as_ptr() as *const _),
                 PCWSTR(work_dir_w.as_ptr()),
                 &si,

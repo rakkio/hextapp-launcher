@@ -11,11 +11,23 @@ const IGNORED_EXE_SUBSTRINGS: &[&str] = &[
     "dotnet",
     "crashhandler",
     "crashreport",
+    "crashpad",
+    "createdump",
     "unitycrashhandler",
     "ue4prereq",
     "ueprereq",
     "redist",
     "updater",
+    "easyanticheat",
+    "battleye",
+    "quicksfv",
+    "physx",
+    "oalinst",
+    "openal",
+    "xnafx",
+    "ndp4",
+    "webview2",
+    "7za",
 ];
 
 const INSTALLER_NAMES: &[&str] = &["setup.exe", "install.exe", "installer.exe"];
