@@ -51,6 +51,8 @@ export default function CatalogView({
   library,
   searchQuery,
   showHero = true,
+  externalSelectedItem = null,
+  onClearExternalSelected,
   onClearSearch,
   onInstall,
   onLaunch,
@@ -61,7 +63,6 @@ export default function CatalogView({
   const { lang, t } = useI18n();
   const [activeTile, setActiveTile] = useState('all');
   const [selectedCategory, setSelectedCategory] = useState('');
-  const [showAllCats, setShowAllCats] = useState(false);
   const [sortBy, setSortBy] = useState('POPULARITY');
   const [favorites, setFavorites] = useState(() => new Set());
   const [categories, setCategories] = useState([]);
@@ -72,9 +73,17 @@ export default function CatalogView({
   const [heroItems, setHeroItems] = useState([]);
   const [heroIdx, setHeroIdx] = useState(0);
   const [selectedItem, setSelectedItem] = useState(null);
+  const [lightboxUrl, setLightboxUrl] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const previousSearchQuery = useRef(searchQuery);
+
+  useEffect(() => {
+    if (externalSelectedItem) {
+      setSelectedItem(externalSelectedItem);
+      onClearExternalSelected?.();
+    }
+  }, [externalSelectedItem, onClearExternalSelected]);
 
   useEffect(() => {
     if (!showHero || searchQuery) return;
@@ -121,13 +130,16 @@ export default function CatalogView({
   };
 
   useEffect(() => {
-    if (!selectedItem) return undefined;
+    if (!selectedItem && !lightboxUrl) return undefined;
     const handleKeyDown = (event) => {
-      if (event.key === 'Escape') setSelectedItem(null);
+      if (event.key === 'Escape') {
+        if (lightboxUrl) setLightboxUrl(null);
+        else setSelectedItem(null);
+      }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [selectedItem]);
+  }, [selectedItem, lightboxUrl]);
 
   useEffect(() => {
     const searchChanged = previousSearchQuery.current !== searchQuery;
@@ -167,6 +179,250 @@ export default function CatalogView({
   const screenshots = (selectedItem?.images || [])
     .filter((image) => image?.url && image.url !== selectedItem.coverImage)
     .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+
+  // ── Full-Page Game Details View (Steam / Epic style) ──
+  if (selectedItem) {
+    const heroArt = selectedItem.heroImage || selectedItem.coverImage || screenshots[0]?.url;
+    const { itemType, consoleSlug } = inferItemKind(selectedItem);
+    return (
+      <div className="detail-page">
+        <div className="detail-topbar">
+          <button
+            type="button"
+            className="btn"
+            onClick={() => setSelectedItem(null)}
+          >
+            <ChevronLeft size={15} /> Volver {showHero ? 'al inicio' : 'a Explorar'}
+          </button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <button
+              type="button"
+              className="btn"
+              onClick={() =>
+                setFavorites((prev) => {
+                  const next = new Set(prev);
+                  if (next.has(selectedItem.id)) next.delete(selectedItem.id);
+                  else next.add(selectedItem.id);
+                  return next;
+                })
+              }
+            >
+              <Heart
+                size={14}
+                color={favorites.has(selectedItem.id) ? '#ec4899' : 'currentColor'}
+                fill={favorites.has(selectedItem.id) ? '#ec4899' : 'none'}
+              />
+              {favorites.has(selectedItem.id) ? 'En favoritos' : 'Favorito'}
+            </button>
+          </div>
+        </div>
+
+        <section className="detail-hero-card">
+          {heroArt && <img className="detail-hero-bg" src={heroArt} alt="" />}
+          <div className="detail-hero-shade" />
+          <div className="detail-hero-body">
+            {selectedItem.coverImage ? (
+              <img className="detail-cover" src={selectedItem.coverImage} alt={selectedItem.name} />
+            ) : (
+              <div className="detail-cover detail-cover-empty">
+                <Gamepad2 size={36} />
+              </div>
+            )}
+            <div className="detail-hero-copy">
+              <div className="chip-row">
+                {selectedItem.category?.name && (
+                  <span className="badge" style={{ background: 'rgba(124,58,237,0.52)', color: '#fff', backdropFilter: 'blur(8px)' }}>
+                    {selectedItem.category.name}
+                  </span>
+                )}
+                {selectedItem.platform && (
+                  <span className="badge" style={{ background: 'rgba(255,255,255,0.14)', color: '#fff', backdropFilter: 'blur(8px)' }}>
+                    {selectedItem.platform}
+                  </span>
+                )}
+                {selectedItem.currentVersion && (
+                  <span className="badge" style={{ background: 'rgba(255,255,255,0.14)', color: '#fff', backdropFilter: 'blur(8px)' }}>
+                    v{selectedItem.currentVersion}
+                  </span>
+                )}
+              </div>
+
+              <h1 className="detail-title">{selectedItem.name}</h1>
+
+              {selectedItem.shortDescription && (
+                <p className="detail-summary">{selectedItem.shortDescription}</p>
+              )}
+
+              <div className="detail-stats-row">
+                <span className="detail-stat-pill">
+                  <Star size={14} fill="#fbbf24" color="#fbbf24" />
+                  {Number(selectedItem.rating || 4.8).toFixed(1)}
+                </span>
+                <span className="detail-stat-pill">
+                  <Download size={14} />
+                  {(selectedItem.downloads || 0).toLocaleString(lang)} descargas
+                </span>
+                {(selectedItem.currentSize || selectedItem.fileSize) && (
+                  <span className="detail-stat-pill">
+                    {selectedItem.currentSize || selectedItem.fileSize}
+                  </span>
+                )}
+              </div>
+
+              <div style={{ display: 'flex', gap: 10, marginTop: 6, flexWrap: 'wrap' }}>
+                {selectedInstalled ? (
+                  <button
+                    className="btn btn-success"
+                    style={{ padding: '11px 24px', fontSize: 13.5 }}
+                    onClick={() => onLaunch(selectedInstalled)}
+                  >
+                    <Play size={15} /> {selectedInstalled.isInstaller ? t('runSetup') : t('play')}
+                  </button>
+                ) : (
+                  <button
+                    className="btn btn-primary"
+                    style={{ padding: '11px 24px', fontSize: 13.5 }}
+                    disabled={busyItemId === selectedItem.id}
+                    onClick={() => handleInstallClick(selectedItem, itemType, consoleSlug)}
+                  >
+                    <Download size={15} /> {busyItemId === selectedItem.id ? 'Preparando descarga...' : t('downloadNow')}
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <div className="detail-grid">
+          <div className="detail-main">
+            {screenshots.length > 0 && (
+              <section className="detail-panel">
+                <h2 className="detail-panel-title">{t('gameScreenshots')}</h2>
+                <div className="detail-gallery">
+                  {screenshots.map((image, index) => (
+                    <button
+                      type="button"
+                      key={`${image.url}-${index}`}
+                      className="detail-shot-btn"
+                      onClick={() => setLightboxUrl(image.url)}
+                    >
+                      <img src={image.url} alt={image.alt || `${selectedItem.name} ${index + 1}`} loading="lazy" />
+                    </button>
+                  ))}
+                </div>
+              </section>
+            )}
+
+            <section className="detail-panel">
+              <h2 className="detail-panel-title">{t('gameAbout')}</h2>
+              <p className="detail-description">
+                {selectedItem.description || selectedItem.shortDescription || t('gameNoDescription')}
+              </p>
+            </section>
+
+            {(selectedItem.systemRequirements?.minimum || selectedItem.systemRequirements?.recommended) && (
+              <section className="detail-panel">
+                <h2 className="detail-panel-title">{t('gameSystemRequirements')}</h2>
+                <div className="detail-reqs-grid">
+                  {selectedItem.systemRequirements.minimum && (
+                    <div className="detail-req-box">
+                      <div className="detail-req-label">{t('gameMinimum')}</div>
+                      <p>{selectedItem.systemRequirements.minimum}</p>
+                    </div>
+                  )}
+                  {selectedItem.systemRequirements.recommended && (
+                    <div className="detail-req-box">
+                      <div className="detail-req-label">{t('gameRecommended')}</div>
+                      <p>{selectedItem.systemRequirements.recommended}</p>
+                    </div>
+                  )}
+                </div>
+              </section>
+            )}
+          </div>
+
+          <aside className="detail-aside">
+            <section className="detail-panel">
+              <h2 className="detail-panel-title">{t('gameInformation')}</h2>
+              <dl className="game-details-metadata">
+                {selectedItem.developer?.name && (
+                  <div><dt>{t('gameDeveloper')}</dt><dd>{selectedItem.developer.name}</dd></div>
+                )}
+                {selectedItem.publisher && (
+                  <div><dt>{t('gamePublisher')}</dt><dd>{selectedItem.publisher}</dd></div>
+                )}
+                {(selectedItem.platform || selectedItem.contentType) && (
+                  <div><dt>{t('gamePlatform')}</dt><dd>{selectedItem.platform || selectedItem.contentType}</dd></div>
+                )}
+                {(selectedItem.currentSize || selectedItem.fileSize) && (
+                  <div><dt>Tamaño</dt><dd>{selectedItem.currentSize || selectedItem.fileSize}</dd></div>
+                )}
+                {selectedItem.currentVersion && (
+                  <div><dt>Versión</dt><dd>v{selectedItem.currentVersion}</dd></div>
+                )}
+                {formattedReleaseDate && (
+                  <div><dt>{t('gameReleaseDate')}</dt><dd>{formattedReleaseDate}</dd></div>
+                )}
+                {formattedUpdatedDate && (
+                  <div><dt>{t('gameUpdated')}</dt><dd>{formattedUpdatedDate}</dd></div>
+                )}
+                {selectedItem.reviewsCount > 0 && (
+                  <div><dt>{t('gameReviews')}</dt><dd>{selectedItem.reviewsCount.toLocaleString(lang)}</dd></div>
+                )}
+                {selectedItem.viewCount > 0 && (
+                  <div><dt>{t('gameViews')}</dt><dd>{selectedItem.viewCount.toLocaleString(lang)}</dd></div>
+                )}
+                {selectedItem.retro?.region && (
+                  <div><dt>{t('gameRegion')}</dt><dd>{selectedItem.retro.region}</dd></div>
+                )}
+                {selectedItem.retro?.format && (
+                  <div><dt>{t('gameFormat')}</dt><dd>{selectedItem.retro.format}</dd></div>
+                )}
+              </dl>
+
+              {selectedItem.genres?.length > 0 && (
+                <div style={{ marginTop: 14 }}>
+                  <div className="detail-req-label" style={{ marginBottom: 8 }}>{t('gameGenres')}</div>
+                  <div className="game-details-tags">
+                    {selectedItem.genres.map((genre) => (
+                      <span className="mini-chip" key={genre}>{genre}</span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {selectedItem.tags?.length > 0 && (
+                <div style={{ marginTop: 14 }}>
+                  <div className="detail-req-label" style={{ marginBottom: 8 }}>Etiquetas</div>
+                  <div className="game-details-tags">
+                    {selectedItem.tags.slice(0, 10).map((tag) => (
+                      <span className="mini-chip" key={tag}>{tag}</span>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </section>
+          </aside>
+        </div>
+
+        {lightboxUrl && (
+          <div className="modal-backdrop" onClick={() => setLightboxUrl(null)}>
+            <div className="detail-lightbox" onClick={(e) => e.stopPropagation()}>
+              <button
+                type="button"
+                className="icon-circle detail-lightbox-close"
+                aria-label="Cerrar imagen"
+                onClick={() => setLightboxUrl(null)}
+              >
+                <X size={18} />
+              </button>
+              <img src={lightboxUrl} alt={selectedItem.name} />
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div>
@@ -367,24 +623,34 @@ export default function CatalogView({
                           <span>{item.fileSize || '—'}</span>
                           <span>{(item.downloads || 0).toLocaleString(lang)} ↓</span>
                         </div>
-                        {installed ? (
+                        <div className="card-footer-actions">
+                          {installed ? (
+                            <button
+                              className="btn btn-success"
+                              style={{ flex: 1 }}
+                              onClick={() => onLaunch(installed)}
+                            >
+                              <Play size={13} /> Jugar
+                            </button>
+                          ) : (
+                            <button
+                              className="btn btn-primary"
+                              style={{ flex: 1 }}
+                              disabled={busyItemId === item.id}
+                              onClick={() => handleInstallClick(item, itemType, consoleSlug)}
+                            >
+                              <Download size={13} /> {busyItemId === item.id ? 'Preparando...' : 'Instalar'}
+                            </button>
+                          )}
                           <button
-                            className="btn btn-success"
-                            style={{ width: '100%', marginTop: 4 }}
-                            onClick={() => onLaunch(installed)}
+                            type="button"
+                            className="btn lib-icon-btn"
+                            title={t('gameDetails')}
+                            onClick={() => setSelectedItem(item)}
                           >
-                            <Play size={13} /> Jugar
+                            <Info size={14} />
                           </button>
-                        ) : (
-                          <button
-                            className="btn btn-primary"
-                            style={{ width: '100%', marginTop: 4 }}
-                            disabled={busyItemId === item.id}
-                            onClick={() => handleInstallClick(item, itemType, consoleSlug)}
-                          >
-                            <Download size={13} /> {busyItemId === item.id ? 'Preparando...' : 'Instalar'}
-                          </button>
-                        )}
+                        </div>
                       </div>
                     </article>
                   );
@@ -408,147 +674,93 @@ export default function CatalogView({
 
       {(!showHero || Boolean(searchQuery)) && (
         <>
-          <header className="explore-heading">
-            <div className="explore-heading-copy">
-              <span className="explore-eyebrow"><Compass size={14} /> {t('navExplore')}</span>
-              <h1 className="explore-title">{t('exploreTitle')}</h1>
-              <p className="explore-subtitle">{t('exploreSubtitle')}</p>
-            </div>
-            {pagination.totalCount > 0 && (
-              <div className="explore-result-count">
-                <strong>{pagination.totalCount.toLocaleString(lang)}</strong>
-                <span>{t('titlesCount')}</span>
-              </div>
-            )}
-          </header>
-
-          <div className="explore-toolbar">
-            <div className="explore-filter-row">
-              <div className="explore-filter-group">
-                <span className="explore-filter-label">{t('platformLabel')}</span>
-                <div className="segmented-pills" role="group" aria-label={t('platformLabel')}>
-                  {[
-                    { id: 'all', label: t('all') },
-                    { id: 'pc', label: 'PC' },
-                    { id: 'retro', label: 'Retro' },
-                    { id: 'android', label: 'Android' },
-                  ].map((platform) => (
-                    <button
-                      key={platform.id}
-                      type="button"
-                      className={`seg-pill ${activeTile === platform.id && !selectedCategory ? 'active' : ''}`}
-                      onClick={() => {
-                        setActiveTile(platform.id);
-                        setSelectedCategory('');
-                        setPage(1);
-                      }}
-                    >
-                      {platform.label}
-                    </button>
-                  ))}
-                </div>
+          <div className="explore-bar-v2">
+            <div className="explore-bar-top">
+              <div className="explore-title-inline">
+                <h1 className="title" style={{ fontSize: 20 }}>
+                  {searchQuery ? `Resultados para "${searchQuery}"` : t('exploreTitle')}
+                </h1>
+                {pagination.totalCount > 0 && (
+                  <span className="badge">{pagination.totalCount.toLocaleString(lang)} {t('titlesCount')}</span>
+                )}
               </div>
 
-              <div className="explore-filter-actions">
-                <div className="explore-filter-group explore-sort-group">
-                  <label className="explore-filter-label" htmlFor="catalog-sort">{t('sortLabel')}</label>
-                  <div className="explore-selects">
-                    <SlidersHorizontal size={14} aria-hidden="true" />
-                    <select
-                      id="catalog-sort"
-                      className="select-pill"
-                      value={sortBy}
-                      onChange={(e) => {
-                        setSortBy(e.target.value);
-                        setPage(1);
-                      }}
-                    >
-                      <option value="POPULARITY">{t('sortPopular')}</option>
-                      <option value="NEWEST">{t('sortNewest')}</option>
-                      <option value="DOWNLOADS">{t('sortDownloads')}</option>
-                      <option value="RATING">{t('sortRating')}</option>
-                    </select>
-                  </div>
+              <div className="explore-controls-right">
+                {categories.length > 0 && (
+                  <select
+                    className="select-pill"
+                    aria-label={t('categoriesLabel')}
+                    value={selectedCategory}
+                    onChange={(e) => {
+                      setSelectedCategory(e.target.value);
+                      setPage(1);
+                    }}
+                  >
+                    <option value="">Todas las categorías</option>
+                    {categories.map((cat) => (
+                      <option key={cat.id} value={cat.slug}>
+                        {cat.name}{cat.metadata?.totalItems ? ` (${cat.metadata.totalItems.toLocaleString(lang)})` : ''}
+                      </option>
+                    ))}
+                  </select>
+                )}
+
+                <div className="explore-selects">
+                  <SlidersHorizontal size={14} aria-hidden="true" />
+                  <select
+                    id="catalog-sort"
+                    className="select-pill"
+                    value={sortBy}
+                    onChange={(e) => {
+                      setSortBy(e.target.value);
+                      setPage(1);
+                    }}
+                  >
+                    <option value="POPULARITY">{t('sortPopular')}</option>
+                    <option value="NEWEST">{t('sortNewest')}</option>
+                    <option value="DOWNLOADS">{t('sortDownloads')}</option>
+                    <option value="RATING">{t('sortRating')}</option>
+                  </select>
                 </div>
 
-                {(activeTile !== 'all' || selectedCategory || sortBy !== 'POPULARITY') && (
-                  <button type="button" className="btn btn-ghost explore-reset-button" onClick={resetFilters}>
+                {(activeTile !== 'all' || selectedCategory || sortBy !== 'POPULARITY' || searchQuery) && (
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ padding: '7px 10px' }}
+                    title={t('clear')}
+                    onClick={() => {
+                      resetFilters();
+                      onClearSearch?.();
+                    }}
+                  >
                     <X size={13} /> {t('clear')}
                   </button>
                 )}
               </div>
             </div>
 
-            {categories.length > 0 && (
-              <section className="explore-category-section" aria-label={t('categoriesLabel')}>
-                <div className="explore-category-heading">{t('categoriesLabel')}</div>
-                <div className="cat-chips-bar">
+            <div className="explore-pills-scroll">
+              {CATEGORY_TILES.map((tile) => {
+                const Icon = tile.icon;
+                const isActive = activeTile === tile.id && !selectedCategory;
+                return (
                   <button
+                    key={tile.id}
                     type="button"
-                    className={`cat-chip ${!selectedCategory ? 'active' : ''}`}
+                    className={`explore-pill-v2 ${isActive ? 'active' : ''}`}
                     onClick={() => {
+                      setActiveTile(tile.id);
                       setSelectedCategory('');
                       setPage(1);
                     }}
                   >
-                    {t('allFem')}
+                    <Icon size={13} />
+                    <span>{tile.label}</span>
                   </button>
-                  {categories.slice(0, 10).map((cat) => (
-                    <button
-                      key={cat.id}
-                      type="button"
-                      className={`cat-chip ${selectedCategory === cat.slug ? 'active' : ''}`}
-                      onClick={() => {
-                        setSelectedCategory(cat.slug);
-                        setPage(1);
-                      }}
-                    >
-                      <span>{cat.name}</span>
-                      <span className="cat-chip-count">
-                        {cat.metadata?.totalItems ? cat.metadata.totalItems.toLocaleString(lang) : ''}
-                      </span>
-                    </button>
-                  ))}
-                  {categories.length > 10 && (
-                    <button
-                      type="button"
-                      className={`cat-chip ${showAllCats ? 'active' : ''}`}
-                      aria-expanded={showAllCats}
-                      aria-controls="catalog-category-drawer"
-                      onClick={() => setShowAllCats((value) => !value)}
-                    >
-                      {showAllCats ? t('hideCats') : `+ ${t('moreCats')} (${categories.length - 10})`}
-                    </button>
-                  )}
-                </div>
-
-                {categories.length > 10 && (
-                  <div
-                    className="cat-drawer-grid"
-                    id="catalog-category-drawer"
-                    hidden={!showAllCats}
-                  >
-                    {categories.slice(10).map((cat) => (
-                      <button
-                        key={cat.id}
-                        type="button"
-                        className={`cat-drawer-item ${selectedCategory === cat.slug ? 'active' : ''}`}
-                        onClick={() => {
-                          setSelectedCategory(cat.slug);
-                          setShowAllCats(false);
-                          setPage(1);
-                        }}
-                      >
-                        <span className="cat-drawer-name">{cat.name}</span>
-                        <span className="cat-chip-count">
-                          {cat.metadata?.totalItems?.toLocaleString(lang) || 0}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </section>
-            )}
+                );
+              })}
+            </div>
           </div>
 
           {error && (
@@ -608,7 +820,11 @@ export default function CatalogView({
 
               return (
                 <div className="game-card" key={item.id}>
-                  <div className="game-cover-wrap">
+                  <div
+                    className="game-cover-wrap"
+                    style={{ cursor: 'pointer' }}
+                    onClick={() => setSelectedItem(item)}
+                  >
                     {item.coverImage ? (
                       <img className="game-cover" src={item.coverImage} alt={item.name} loading="lazy" />
                     ) : (
@@ -616,24 +832,28 @@ export default function CatalogView({
                         <Sparkles size={26} color="var(--accent)" />
                       </div>
                     )}
+                    <div className="game-cover-hover-pill">
+                      <Info size={12} /> Ver detalles
+                    </div>
                     <span className="game-tag-top">
                       {itemType === 'retro'
                         ? consoleSlug?.toUpperCase()
                         : itemType === 'android'
                         ? 'APK'
-                        : 'Más Popular'}
+                        : item.platform || 'PC'}
                     </span>
                     <button
                       type="button"
                       className="game-fav-btn"
-                      onClick={() =>
+                      onClick={(e) => {
+                        e.stopPropagation();
                         setFavorites((prev) => {
                           const next = new Set(prev);
                           if (next.has(item.id)) next.delete(item.id);
                           else next.add(item.id);
                           return next;
-                        })
-                      }
+                        });
+                      }}
                     >
                       <Heart
                         size={13}
@@ -644,7 +864,12 @@ export default function CatalogView({
                   </div>
 
                   <div className="game-card-body">
-                    <h3 className="game-title" title={item.name}>
+                    <h3
+                      className="game-title"
+                      title={item.name}
+                      style={{ cursor: 'pointer' }}
+                      onClick={() => setSelectedItem(item)}
+                    >
                       {item.name}
                     </h3>
 
@@ -663,36 +888,39 @@ export default function CatalogView({
                         <Star size={11} fill="#fbbf24" color="#fbbf24" />
                         {(item.rating || 4.8).toFixed(1)}
                       </span>
-                      <span>{item.fileSize || 'Nexus'}</span>
+                      <span>{item.fileSize || item.currentSize || 'Nexus'}</span>
                     </div>
 
-                    <button
-                      className="game-details-button"
-                      onClick={() => setSelectedItem(item)}
-                      aria-label={`${t('gameDetails')}: ${item.name}`}
-                    >
-                      <Info size={13} /> {t('gameDetails')}
-                    </button>
-
-                    {installed ? (
+                    <div className="card-footer-actions">
+                      {installed ? (
+                        <button
+                          className="btn btn-success"
+                          style={{ flex: 1 }}
+                          onClick={() => onLaunch(installed)}
+                        >
+                          <Play size={13} /> {installed.isInstaller ? 'Instalar Setup' : 'Jugar'}
+                        </button>
+                      ) : (
+                        <button
+                          className="btn btn-primary"
+                          style={{ flex: 1 }}
+                          disabled={isBusy}
+                          onClick={() => handleInstallClick(item, itemType, consoleSlug)}
+                        >
+                          <Download size={13} />
+                          {isBusy ? 'Instalando...' : 'Descargar'}
+                        </button>
+                      )}
                       <button
-                        className="btn btn-success"
-                        style={{ width: '100%' }}
-                        onClick={() => onLaunch(installed)}
+                        type="button"
+                        className="btn lib-icon-btn"
+                        title={t('gameDetails')}
+                        aria-label={`${t('gameDetails')}: ${item.name}`}
+                        onClick={() => setSelectedItem(item)}
                       >
-                        <Play size={13} /> {installed.isInstaller ? 'Instalar Setup' : 'Jugar'}
+                        <Info size={14} />
                       </button>
-                    ) : (
-                      <button
-                        className="btn btn-primary"
-                        style={{ width: '100%' }}
-                        disabled={isBusy}
-                        onClick={() => handleInstallClick(item, itemType, consoleSlug)}
-                      >
-                        <Download size={13} />
-                        {isBusy ? 'Instalando...' : 'Descargar'}
-                      </button>
-                    )}
+                    </div>
                   </div>
                 </div>
               );
@@ -729,161 +957,6 @@ export default function CatalogView({
         </>
       )}
         </>
-      )}
-
-      {selectedItem && (
-        <div className="modal-backdrop game-details-backdrop" onClick={() => setSelectedItem(null)}>
-          <section
-            className="modal game-details-modal"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="game-details-title"
-            onClick={(event) => event.stopPropagation()}
-          >
-            <header className="game-details-hero">
-              {selectedItem.heroImage && (
-                <img className="game-details-art" src={selectedItem.heroImage} alt="" />
-              )}
-              <div className="game-details-shade" />
-              <button
-                className="icon-circle game-details-close"
-                onClick={() => setSelectedItem(null)}
-                aria-label={t('gameClose')}
-              >
-                <X size={17} />
-              </button>
-              <div className="game-details-heading">
-                {selectedItem.coverImage && (
-                  <img className="game-details-cover" src={selectedItem.coverImage} alt="" />
-                )}
-                <div className="game-details-intro">
-                  <div className="chip-row">
-                    {selectedItem.category?.name && <span className="badge">{selectedItem.category.name}</span>}
-                    {selectedItem.platform && <span className="badge">{selectedItem.platform}</span>}
-                    {selectedItem.contentType && <span className="badge">{selectedItem.contentType}</span>}
-                  </div>
-                  <h2 className="game-details-title" id="game-details-title">{selectedItem.name}</h2>
-                  {selectedItem.shortDescription && (
-                    <p className="game-details-summary">{selectedItem.shortDescription}</p>
-                  )}
-                  <div className="game-details-highlights">
-                    {selectedItem.rating > 0 && (
-                      <span><Star size={14} fill="#fbbf24" color="#fbbf24" /> {Number(selectedItem.rating).toFixed(1)}</span>
-                    )}
-                    {selectedItem.downloads > 0 && (
-                      <span><Download size={14} /> {selectedItem.downloads.toLocaleString(lang)}</span>
-                    )}
-                    {selectedItem.currentVersion && <span>v{selectedItem.currentVersion}</span>}
-                    {selectedItem.currentSize && <span>{selectedItem.currentSize}</span>}
-                  </div>
-                </div>
-              </div>
-            </header>
-
-            <div className="game-details-content">
-              <div className="game-details-main">
-                <section className="game-details-section">
-                  <h3>{t('gameAbout')}</h3>
-                  <p className="game-details-description">
-                    {selectedItem.description || selectedItem.shortDescription || t('gameNoDescription')}
-                  </p>
-                </section>
-
-                {selectedItem.genres?.length > 0 && (
-                  <section className="game-details-section">
-                    <h3>{t('gameGenres')}</h3>
-                    <div className="game-details-tags">
-                      {selectedItem.genres.map((genre) => <span className="mini-chip" key={genre}>{genre}</span>)}
-                    </div>
-                  </section>
-                )}
-
-                {screenshots.length > 0 && (
-                  <section className="game-details-section">
-                    <h3>{t('gameScreenshots')}</h3>
-                    <div className="game-details-gallery">
-                      {screenshots.map((image, index) => (
-                        <img key={`${image.url}-${index}`} src={image.url} alt={image.alt || `${selectedItem.name} ${index + 1}`} />
-                      ))}
-                    </div>
-                  </section>
-                )}
-
-                {(selectedItem.systemRequirements?.minimum || selectedItem.systemRequirements?.recommended) && (
-                  <section className="game-details-section">
-                    <h3>{t('gameSystemRequirements')}</h3>
-                    {selectedItem.systemRequirements.minimum && (
-                      <p><strong>{t('gameMinimum')}:</strong> {selectedItem.systemRequirements.minimum}</p>
-                    )}
-                    {selectedItem.systemRequirements.recommended && (
-                      <p><strong>{t('gameRecommended')}:</strong> {selectedItem.systemRequirements.recommended}</p>
-                    )}
-                  </section>
-                )}
-              </div>
-
-              <aside className="game-details-aside">
-                <h3>{t('gameInformation')}</h3>
-                <dl className="game-details-metadata">
-                  {selectedItem.developer?.name && (
-                    <div><dt>{t('gameDeveloper')}</dt><dd>{selectedItem.developer.name}</dd></div>
-                  )}
-                  {selectedItem.publisher && (
-                    <div><dt>{t('gamePublisher')}</dt><dd>{selectedItem.publisher}</dd></div>
-                  )}
-                  {(selectedItem.platform || selectedItem.contentType) && (
-                    <div><dt>{t('gamePlatform')}</dt><dd>{selectedItem.platform || selectedItem.contentType}</dd></div>
-                  )}
-                  {formattedReleaseDate && (
-                    <div><dt>{t('gameReleaseDate')}</dt><dd>{formattedReleaseDate}</dd></div>
-                  )}
-                  {formattedUpdatedDate && (
-                    <div><dt>{t('gameUpdated')}</dt><dd>{formattedUpdatedDate}</dd></div>
-                  )}
-                  {selectedItem.reviewsCount > 0 && (
-                    <div><dt>{t('gameReviews')}</dt><dd>{selectedItem.reviewsCount.toLocaleString(lang)}</dd></div>
-                  )}
-                  {selectedItem.viewCount > 0 && (
-                    <div><dt>{t('gameViews')}</dt><dd>{selectedItem.viewCount.toLocaleString(lang)}</dd></div>
-                  )}
-                  {selectedItem.retro?.region && (
-                    <div><dt>{t('gameRegion')}</dt><dd>{selectedItem.retro.region}</dd></div>
-                  )}
-                  {selectedItem.retro?.format && (
-                    <div><dt>{t('gameFormat')}</dt><dd>{selectedItem.retro.format}</dd></div>
-                  )}
-                </dl>
-                {selectedItem.tags?.length > 0 && (
-                  <div className="game-details-tags">
-                    {selectedItem.tags.slice(0, 8).map((tag) => <span className="mini-chip" key={tag}>{tag}</span>)}
-                  </div>
-                )}
-                {selectedInstalled ? (
-                  <button
-                    className="btn btn-success game-details-action"
-                    onClick={() => {
-                      onLaunch(selectedInstalled);
-                      setSelectedItem(null);
-                    }}
-                  >
-                    <Play size={14} /> {selectedInstalled.isInstaller ? t('runSetup') : t('play')}
-                  </button>
-                ) : (
-                  <button
-                    className="btn btn-primary game-details-action"
-                    disabled={busyItemId === selectedItem.id}
-                    onClick={() => {
-                      const { itemType, consoleSlug } = inferItemKind(selectedItem);
-                      handleInstallClick(selectedItem, itemType, consoleSlug);
-                    }}
-                  >
-                    <Download size={14} /> {busyItemId === selectedItem.id ? 'Instalando...' : t('downloadNow')}
-                  </button>
-                )}
-              </aside>
-            </div>
-          </section>
-        </div>
       )}
     </div>
   );

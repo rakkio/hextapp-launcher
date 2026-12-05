@@ -54,6 +54,7 @@ export default function App() {
   const [updatingApp, setUpdatingApp] = useState(false);
   const [earlyExitPrompt, setEarlyExitPrompt] = useState(null);
   const [toasts, setToasts] = useState([]);
+  const [externalSelectedItem, setExternalSelectedItem] = useState(null);
   const searchInputRef = useRef(null);
 
   const pushToast = useCallback((message, type = 'info', duration = 4500) => {
@@ -261,7 +262,7 @@ export default function App() {
           <img
             src="/logo.png"
             alt="Hextapp"
-            style={{ width: '100%', maxHeight: 54, objectFit: 'contain', display: 'block' }}
+            style={{ width: '100%', maxHeight: 112, objectFit: 'contain', display: 'block' }}
           />
         </div>
 
@@ -524,6 +525,8 @@ export default function App() {
                 library={library}
                 searchQuery={activeSearch}
                 showHero={tab === 'home'}
+                externalSelectedItem={externalSelectedItem}
+                onClearExternalSelected={() => setExternalSelectedItem(null)}
                 onClearSearch={() => {
                   setSearchInput('');
                   setActiveSearch('');
@@ -596,11 +599,9 @@ export default function App() {
                     type="button"
                     className="top-game-row"
                     key={g.id}
-                    aria-label={`${t('navExplore')}: ${g.name}`}
+                    aria-label={`${t('gameDetails')}: ${g.name}`}
                     onClick={() => {
-                      setSearchInput(g.name);
-                      setActiveSearch(g.name);
-                      setTab('explore');
+                      setExternalSelectedItem(g);
                     }}
                   >
                     <span className="top-rank">{idx + 1}</span>
@@ -617,7 +618,7 @@ export default function App() {
                         {(g.downloads || 0).toLocaleString()} {t('topDownloads')}
                       </div>
                     </div>
-                    <Search size={13} color="var(--muted)" />
+                    <Info size={13} color="var(--muted)" />
                   </button>
                 ))}
               </div>
