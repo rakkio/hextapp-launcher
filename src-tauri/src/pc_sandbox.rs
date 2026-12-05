@@ -383,8 +383,9 @@ fn apply_sandbox_acls(
         return;
     }
 
-    // Allow Modify (M) + Low Integrity on install_path/exe_dir so games that store
-    // local saves, configs, or INI files beside their executable can save properly.
+    // Allow Modify (M) on install_path/exe_dir at Medium integrity so games that store
+    // local saves, configs, or INI files beside their executable can save properly
+    // without breaking DLL loading on Windows 11.
     let install_grant = "*S-1-5-32-545:(OI)(CI)M";
     let res_install = cmd_hidden("icacls")
         .arg(install_path)
@@ -395,7 +396,7 @@ fn apply_sandbox_acls(
     }
     let _ = cmd_hidden("icacls")
         .arg(install_path)
-        .args(["/setintegritylevel", "(OI)(CI)Low", "/Q"])
+        .args(["/setintegritylevel", "(OI)(CI)Medium", "/Q"])
         .output();
 
     if exe_dir != install_path && exe_dir.exists() {
@@ -405,7 +406,7 @@ fn apply_sandbox_acls(
             .output();
         let _ = cmd_hidden("icacls")
             .arg(exe_dir)
-            .args(["/setintegritylevel", "(OI)(CI)Low", "/Q"])
+            .args(["/setintegritylevel", "(OI)(CI)Medium", "/Q"])
             .output();
     }
 
@@ -1053,13 +1054,11 @@ fn launch_windows_restricted(
     use std::mem::{size_of, zeroed};
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::AsRawHandle;
-    use windows::core::{w, PCWSTR, PWSTR};
-    use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL, PSID};
-    use windows::Win32::Security::Authorization::ConvertStringSidToSidW;
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::Security::{
-        CreateRestrictedToken, GetLengthSid, SetTokenInformation, TokenIntegrityLevel,
-        DISABLE_MAX_PRIVILEGE, SID_AND_ATTRIBUTES, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY,
-        TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+        CreateRestrictedToken, LUA_TOKEN, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY,
+        TOKEN_DUPLICATE, TOKEN_QUERY,
     };
     use windows::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicUIRestrictions,
@@ -1111,36 +1110,26 @@ fn launch_windows_restricted(
         }
 
         // 2. Build Restricted Token:
-        // - Deny-only for BUILTIN\Administrators (S-1-5-32-544) + DISABLE_MAX_PRIVILEGE
-        // - Low Integrity (S-1-16-4096) enforces kernel-level NO_WRITE_UP so the game
-        //   cannot modify Host OS, user documents, .ssh, browsers, autorun registry, or
-        //   other games (which are hardened to Medium/RX), while still allowing Unity
-        //   LocalAppDataLow saves and GPU/DirectX/HKCU reads.
+        // - LUA_TOKEN + Deny-only for BUILTIN\Administrators (S-1-5-32-544)
+        //   strips all admin privileges while preserving SeChangeNotifyPrivilege
+        //   and Medium integrity so Windows 11's DLL loader loads UnityPlayer.dll,
+        //   DirectX/Vulkan drivers, and LocalAppDataLow/Documents saves cleanly
+        //   (Low Integrity causes 0xC0000135 STATUS_DLL_NOT_FOUND on Win11).
         let mut current_token = HANDLE::default();
         let mut restricted_token = HANDLE::default();
-        let mut low_integrity_applied = false;
+        let low_integrity_applied = false;
 
-        let mut admin_sid = PSID::default();
-        let mut low_sid = PSID::default();
-
-        let sids_ok = ConvertStringSidToSidW(w!("S-1-5-32-544"), &mut admin_sid).is_ok();
-
-        let token_ok = sids_ok
-            && OpenProcessToken(
-                GetCurrentProcess(),
-                TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT,
-                &mut current_token,
-            )
-            .is_ok()
+        let token_ok = OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT,
+            &mut current_token,
+        )
+        .is_ok()
             && {
-                let disable_sids = [SID_AND_ATTRIBUTES {
-                    Sid: admin_sid,
-                    Attributes: 0,
-                }];
                 CreateRestrictedToken(
                     current_token,
-                    DISABLE_MAX_PRIVILEGE,
-                    Some(&disable_sids),
+                    LUA_TOKEN,
+                    None,
                     None,
                     None,
                     &mut restricted_token,
@@ -1150,30 +1139,6 @@ fn launch_windows_restricted(
 
         if !current_token.is_invalid() {
             let _ = CloseHandle(current_token);
-        }
-
-        if token_ok && ConvertStringSidToSidW(w!("S-1-16-4096"), &mut low_sid).is_ok() {
-            let sid_len = GetLengthSid(low_sid) as usize;
-            let mut buf = vec![0u8; size_of::<TOKEN_MANDATORY_LABEL>() + sid_len];
-            let label = &mut *(buf.as_mut_ptr() as *mut TOKEN_MANDATORY_LABEL);
-            let sid_dst = buf.as_mut_ptr().add(size_of::<TOKEN_MANDATORY_LABEL>());
-            std::ptr::copy_nonoverlapping(low_sid.0 as *const u8, sid_dst, sid_len);
-            label.Label = SID_AND_ATTRIBUTES {
-                Sid: PSID(sid_dst as *mut _),
-                Attributes: 0x0000_0020, // SE_GROUP_INTEGRITY
-            };
-            low_integrity_applied = SetTokenInformation(
-                restricted_token,
-                TokenIntegrityLevel,
-                buf.as_ptr() as *const _,
-                buf.len() as u32,
-            )
-            .is_ok();
-            let _ = LocalFree(HLOCAL(low_sid.0));
-        }
-
-        if !admin_sid.is_invalid() {
-            let _ = LocalFree(HLOCAL(admin_sid.0));
         }
 
         if token_ok {
