@@ -174,6 +174,7 @@ pub fn build_clean_env(
     saves_dir: &Path,
     ephemeral_dir: &Path,
     session_dir: Option<&Path>,
+    work_dir: Option<&Path>,
 ) -> HashMap<String, String> {
     let mut env = HashMap::new();
     let keep_vars = [
@@ -192,6 +193,15 @@ pub fn build_clean_env(
     for key in keep_vars {
         if let Ok(val) = std::env::var(key) {
             env.insert(key.to_string(), val);
+        }
+    }
+    if let Some(wd) = work_dir {
+        let wd_str = wd.to_string_lossy().to_string();
+        let existing_path = env.get("PATH").cloned().unwrap_or_default();
+        if existing_path.is_empty() {
+            env.insert("PATH".to_string(), wd_str);
+        } else {
+            env.insert("PATH".to_string(), format!("{wd_str};{existing_path}"));
         }
     }
 
@@ -517,7 +527,7 @@ impl SandboxBackend for WindowsRestrictedBackend {
 
     fn launch(&self, ctx: &SandboxLaunchContext<'_>) -> Result<SandboxLaunchResult, String> {
         let (saves_dir, ephemeral_dir, session_dir) = prepare_sandbox_dirs(ctx.data_dir, ctx.item)?;
-        let clean_env = build_clean_env(&saves_dir, &ephemeral_dir, session_dir.as_deref());
+        let clean_env = build_clean_env(&saves_dir, &ephemeral_dir, session_dir.as_deref(), Some(ctx.work_dir));
         let mut warnings = Vec::new();
 
         apply_sandbox_acls(
@@ -671,7 +681,7 @@ impl SandboxBackend for WindowsAppContainerBackend {
 
     fn launch(&self, ctx: &SandboxLaunchContext<'_>) -> Result<SandboxLaunchResult, String> {
         let (saves_dir, ephemeral_dir, session_dir) = prepare_sandbox_dirs(ctx.data_dir, ctx.item)?;
-        let clean_env = build_clean_env(&saves_dir, &ephemeral_dir, session_dir.as_deref());
+        let clean_env = build_clean_env(&saves_dir, &ephemeral_dir, session_dir.as_deref(), Some(ctx.work_dir));
         let mut warnings = Vec::new();
 
         #[cfg(target_os = "windows")]
@@ -899,8 +909,7 @@ fn launch_windows_appcontainer(
         InitializeProcThreadAttributeList(attr_list, 2, 0, &mut attr_size)
             .map_err(|e| format!("InitializeProcThreadAttributeList failed: {e}"))?;
 
-        let mut mitigation_flags: u64 = PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_NO_REMOTE_VAL
-            | PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_NO_LOW_LABEL_VAL;
+        let mut mitigation_flags: u64 = PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_NO_REMOTE_VAL;
         let _ = UpdateProcThreadAttribute(
             attr_list,
             0,
@@ -1151,6 +1160,11 @@ fn launch_windows_restricted(
         }
 
         if token_ok {
+            let exe_path_w: Vec<u16> = exe_path
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
             let mut cmd_line: Vec<u16> = OsStr::new(&format!("\"{}\"", exe_path.display()))
                 .encode_wide()
                 .chain(std::iter::once(0))
@@ -1174,7 +1188,7 @@ fn launch_windows_restricted(
 
             let res = CreateProcessAsUserW(
                 restricted_token,
-                None,
+                PCWSTR(exe_path_w.as_ptr()),
                 PWSTR(cmd_line.as_mut_ptr()),
                 None,
                 None,
