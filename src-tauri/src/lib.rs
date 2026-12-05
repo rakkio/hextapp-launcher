@@ -1556,13 +1556,11 @@ pub fn run() {
             }
             let session: Option<AuthSession> = load_json(&data_dir.join("auth_session.json"));
 
-            let has_android = library.iter().any(|i| i.item_type == "android");
             let pc_ids: Vec<String> = library
                 .iter()
                 .filter(|i| i.item_type == "pc")
                 .map(|i| i.id.clone())
                 .collect();
-            let emu_dir_prewarm = PathBuf::from(&settings.emulators_dir);
 
             std::thread::spawn(move || {
                 pc_sandbox::cleanup_orphan_firewall_rules(&pc_ids);
@@ -1576,11 +1574,6 @@ pub fn run() {
                 auth_token: Mutex::new(session.map(|s| s.token)),
             });
 
-            if has_android {
-                std::thread::spawn(move || {
-                    android_container::prewarm_container_if_needed(&emu_dir_prewarm);
-                });
-            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

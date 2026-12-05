@@ -175,6 +175,7 @@ pub fn build_clean_env(
     ephemeral_dir: &Path,
     session_dir: Option<&Path>,
     work_dir: Option<&Path>,
+    offline: bool,
 ) -> HashMap<String, String> {
     let mut env = HashMap::new();
     let keep_vars = [
@@ -233,6 +234,14 @@ pub fn build_clean_env(
     // Force installers/games with requireAdministrator manifests to run inside our
     // Low-Integrity sandbox without requesting UAC elevation (prevents Error 740).
     env.insert("__COMPAT_LAYER".to_string(), "RunAsInvoker".to_string());
+    if offline {
+        // Dead-sink proxy for offline/singleplayer mode so HTTP/HTTPS telemetry is
+        // blocked cleanly even when the launcher runs without Administrator firewall rights.
+        env.insert("HTTP_PROXY".to_string(), "http://127.0.0.1:9".to_string());
+        env.insert("HTTPS_PROXY".to_string(), "http://127.0.0.1:9".to_string());
+        env.insert("ALL_PROXY".to_string(), "http://127.0.0.1:9".to_string());
+        env.insert("NO_PROXY".to_string(), String::new());
+    }
     env.insert("HEXTAPP_SANDBOX".to_string(), "1".to_string());
     env.insert(
         "HEXTAPP_SAVES_DIR".to_string(),
@@ -316,13 +325,9 @@ fn apply_firewall_policy(
 
     match (out_res, in_res) {
         (Ok(o), Ok(i)) if o.status.success() && i.status.success() => (true, None),
-        _ => (
-            false,
-            Some(
-                "Regla de Firewall no aplicada (requiere permisos de administrador una vez). El proceso sigue aislado por token y Job Object."
-                    .to_string(),
-            ),
-        ),
+        // Non-admin launches rely on Low-Integrity token + Job Object + dead-sink proxy;
+        // don't alarm the user with a warning toast on every single game start.
+        _ => (false, None),
     }
 }
 
@@ -527,7 +532,13 @@ impl SandboxBackend for WindowsRestrictedBackend {
 
     fn launch(&self, ctx: &SandboxLaunchContext<'_>) -> Result<SandboxLaunchResult, String> {
         let (saves_dir, ephemeral_dir, session_dir) = prepare_sandbox_dirs(ctx.data_dir, ctx.item)?;
-        let clean_env = build_clean_env(&saves_dir, &ephemeral_dir, session_dir.as_deref(), Some(ctx.work_dir));
+        let clean_env = build_clean_env(
+            &saves_dir,
+            &ephemeral_dir,
+            session_dir.as_deref(),
+            Some(ctx.work_dir),
+            ctx.item.isolation.mode == GameMode::Single,
+        );
         let mut warnings = Vec::new();
 
         apply_sandbox_acls(
@@ -681,7 +692,13 @@ impl SandboxBackend for WindowsAppContainerBackend {
 
     fn launch(&self, ctx: &SandboxLaunchContext<'_>) -> Result<SandboxLaunchResult, String> {
         let (saves_dir, ephemeral_dir, session_dir) = prepare_sandbox_dirs(ctx.data_dir, ctx.item)?;
-        let clean_env = build_clean_env(&saves_dir, &ephemeral_dir, session_dir.as_deref(), Some(ctx.work_dir));
+        let clean_env = build_clean_env(
+            &saves_dir,
+            &ephemeral_dir,
+            session_dir.as_deref(),
+            Some(ctx.work_dir),
+            ctx.item.isolation.mode == GameMode::Single,
+        );
         let mut warnings = Vec::new();
 
         #[cfg(target_os = "windows")]
