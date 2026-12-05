@@ -24,6 +24,14 @@ export async function openFileDialog(options = {}) {
   return open(options);
 }
 
+export async function saveFileDialog(options = {}) {
+  if (!isTauri()) {
+    return null;
+  }
+  const { save } = await import('@tauri-apps/plugin-dialog');
+  return save(options);
+}
+
 export async function onDeepLink(handler) {
   if (!isTauri()) {
     return () => {};

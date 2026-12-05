@@ -388,6 +388,133 @@ struct SandboxEarlyExitPayload {
     elapsed_ms: u64,
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SavesInfo {
+    saves_dir: String,
+    file_count: u64,
+    total_bytes: u64,
+}
+
+fn count_dir_stats(dir: &Path) -> (u64, u64) {
+    let mut files = 0u64;
+    let mut bytes = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&d) else { continue };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if let Ok(m) = entry.metadata() {
+                files += 1;
+                bytes += m.len();
+            }
+        }
+    }
+    (files, bytes)
+}
+
+#[tauri::command]
+fn get_item_saves_info(state: State<'_, AppState>, item_id: String) -> Result<SavesInfo, String> {
+    let saves_dir = pc_sandbox::ensure_game_saves_dir(&state.data_dir, &item_id)?;
+    let (file_count, total_bytes) = count_dir_stats(&saves_dir);
+    Ok(SavesInfo {
+        saves_dir: saves_dir.to_string_lossy().to_string(),
+        file_count,
+        total_bytes,
+    })
+}
+
+#[tauri::command]
+fn open_item_saves_dir(state: State<'_, AppState>, item_id: String) -> Result<String, String> {
+    let saves_dir = pc_sandbox::ensure_game_saves_dir(&state.data_dir, &item_id)?;
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("explorer")
+            .arg(&saves_dir)
+            .spawn()
+            .map_err(|e| format!("No se pudo abrir la carpeta de guardados: {e}"))?;
+    }
+    Ok(saves_dir.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn import_item_saves(
+    state: State<'_, AppState>,
+    item_id: String,
+    source_path: String,
+) -> Result<SavesInfo, String> {
+    let saves_dir = pc_sandbox::ensure_game_saves_dir(&state.data_dir, &item_id)?;
+    let src = PathBuf::from(&source_path);
+    if !src.exists() {
+        return Err("El archivo seleccionado no existe.".to_string());
+    }
+    let ext = src
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "zip" || ext == "7z" || ext == "nx6r" {
+        nexus_extractor::extract_archive(&src, &saves_dir)?;
+    } else if src.is_file() {
+        let name = src
+            .file_name()
+            .ok_or_else(|| "Nombre de archivo inválido".to_string())?;
+        fs::copy(&src, saves_dir.join(name))
+            .map_err(|e| format!("Error copiando archivo de partida: {e}"))?;
+    } else {
+        return Err("Selecciona un archivo de partida o un paquete .zip/.7z/.nx6r.".to_string());
+    }
+    let _ = pc_sandbox::ensure_game_saves_dir(&state.data_dir, &item_id);
+    let (file_count, total_bytes) = count_dir_stats(&saves_dir);
+    Ok(SavesInfo {
+        saves_dir: saves_dir.to_string_lossy().to_string(),
+        file_count,
+        total_bytes,
+    })
+}
+
+#[tauri::command]
+fn export_item_saves(
+    state: State<'_, AppState>,
+    item_id: String,
+    dest_zip: String,
+) -> Result<String, String> {
+    let saves_dir = pc_sandbox::ensure_game_saves_dir(&state.data_dir, &item_id)?;
+    let out_file = File::create(&dest_zip)
+        .map_err(|e| format!("No se pudo crear el archivo backup: {e}"))?;
+    let mut zip_writer = zip::ZipWriter::new(out_file);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+
+    let mut stack = vec![saves_dir.clone()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.is_file() {
+                if let Ok(rel) = p.strip_prefix(&saves_dir) {
+                    let rel_name = rel.to_string_lossy().replace('\\', "/");
+                    zip_writer
+                        .start_file(rel_name, options)
+                        .map_err(|e| format!("Error empaquetando partida: {e}"))?;
+                    let mut f = File::open(&p)
+                        .map_err(|e| format!("Error leyendo {}: {e}", p.display()))?;
+                    std::io::copy(&mut f, &mut zip_writer)
+                        .map_err(|e| format!("Error escribiendo zip: {e}"))?;
+                }
+            }
+        }
+    }
+    zip_writer
+        .finish()
+        .map_err(|e| format!("Error finalizando zip: {e}"))?;
+    Ok(dest_zip)
+}
+
 #[tauri::command]
 async fn launch_game(
     app: AppHandle,
@@ -1484,6 +1611,10 @@ pub fn run() {
             get_sandbox_capabilities,
             set_item_isolation_policy,
             check_item_exe_reputation,
+            get_item_saves_info,
+            open_item_saves_dir,
+            import_item_saves,
+            export_item_saves,
             launch_game,
             download_and_install_item,
             cancel_download,

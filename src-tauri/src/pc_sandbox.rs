@@ -427,12 +427,54 @@ fn apply_sandbox_acls(
             .output();
     }
 
+    // Allow Low-Integrity writes strictly inside Windows' dedicated game-save subfolders
+    // (`Documents\My Games` and `Saved Games`), leaving `Documents` root, `Desktop`,
+    // `Downloads`, `.ssh`, browsers, and system folders protected at Medium/High integrity.
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let user_root = PathBuf::from(profile);
+        for game_save_dir in [
+            user_root.join("Documents").join("My Games"),
+            user_root.join("Saved Games"),
+        ] {
+            if fs::create_dir_all(&game_save_dir).is_ok() {
+                let _ = cmd_hidden("icacls")
+                    .arg(&game_save_dir)
+                    .args(["/setintegritylevel", "(OI)(CI)Low", "/Q"])
+                    .output();
+            }
+        }
+    }
+
     if is_installer {
         let _ = cmd_hidden("icacls")
             .arg(install_path)
             .args(["/setintegritylevel", "(OI)(CI)Low", "/Q"])
             .output();
     }
+}
+
+/// Ensures a game's isolated saves directory exists and has Low-Integrity ACLs
+/// so imported save files are immediately readable/writable by the sandboxed game.
+pub fn ensure_game_saves_dir(data_dir: &Path, item_id: &str) -> Result<PathBuf, String> {
+    let saves_dir = sandbox_root_dir(data_dir, item_id).join("saves");
+    fs::create_dir_all(&saves_dir)
+        .map_err(|e| format!("Failed to create saves dir: {e}"))?;
+    let _ = fs::create_dir_all(saves_dir.join("Documents").join("My Games"));
+    let _ = fs::create_dir_all(saves_dir.join("Saved Games"));
+    let _ = fs::create_dir_all(saves_dir.join("AppData").join("Roaming"));
+    let _ = fs::create_dir_all(saves_dir.join("AppData").join("Local"));
+    let _ = fs::create_dir_all(saves_dir.join("AppData").join("LocalLow"));
+    if cfg!(target_os = "windows") {
+        let _ = cmd_hidden("icacls")
+            .arg(&saves_dir)
+            .args(["/grant", "*S-1-5-32-545:(OI)(CI)F", "/Q"])
+            .output();
+        let _ = cmd_hidden("icacls")
+            .arg(&saves_dir)
+            .args(["/setintegritylevel", "(OI)(CI)Low", "/Q"])
+            .output();
+    }
+    Ok(saves_dir)
 }
 
 /// Restores Medium integrity + Read/Execute (RX) on a game's installation folder

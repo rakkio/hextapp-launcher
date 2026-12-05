@@ -1,6 +1,19 @@
 import React, { useEffect, useState } from 'react';
-import { Compass, FileCode2, FolderCog, Gamepad2, Globe, Play, Shield, Trash2 } from 'lucide-react';
-import { invokeCmd } from '../lib/tauriBridge.js';
+import {
+  Compass,
+  Download,
+  FileCode2,
+  FolderCog,
+  FolderOpen,
+  Gamepad2,
+  Globe,
+  Play,
+  Save,
+  Shield,
+  Trash2,
+  Upload,
+} from 'lucide-react';
+import { invokeCmd, openFileDialog, saveFileDialog } from '../lib/tauriBridge.js';
 import { useI18n } from '../lib/i18n.js';
 
 function exeBasename(path) {
@@ -22,6 +35,9 @@ export default function LibraryView({ library, onLaunch, onRefresh, onNavigate, 
   const [candidates, setCandidates] = useState([]);
   const [extractingIso, setExtractingIso] = useState(false);
   const [shieldFor, setShieldFor] = useState(null);
+  const [savesFor, setSavesFor] = useState(null);
+  const [savesInfo, setSavesInfo] = useState(null);
+  const [savesBusy, setSavesBusy] = useState(false);
   const [policyDraft, setPolicyDraft] = useState(DEFAULT_ISOLATION);
   const [repReport, setRepReport] = useState(null);
   const [repLoading, setRepLoading] = useState(false);
@@ -105,6 +121,66 @@ export default function LibraryView({ library, onLaunch, onRefresh, onNavigate, 
     });
     setShieldFor(null);
     onRefresh();
+  };
+
+  const openSavesModal = async (item) => {
+    setSavesFor(item);
+    setSavesInfo(null);
+    try {
+      const info = await invokeCmd('get_item_saves_info', { itemId: item.id });
+      setSavesInfo(info);
+    } catch (err) {
+      onNotify?.(err?.message || String(err), 'error');
+    }
+  };
+
+  const handleOpenSavesFolder = async () => {
+    if (!savesFor) return;
+    try {
+      await invokeCmd('open_item_saves_dir', { itemId: savesFor.id });
+    } catch (err) {
+      onNotify?.(err?.message || String(err), 'error');
+    }
+  };
+
+  const handleImportSaves = async () => {
+    if (!savesFor) return;
+    const picked = await openFileDialog({ multiple: false });
+    if (!picked || typeof picked !== 'string') return;
+    setSavesBusy(true);
+    try {
+      const info = await invokeCmd('import_item_saves', {
+        itemId: savesFor.id,
+        sourcePath: picked,
+      });
+      setSavesInfo(info);
+      onNotify?.(`Partida instalada en los guardados de ${savesFor.title}.`, 'success');
+    } catch (err) {
+      onNotify?.(err?.message || String(err), 'error');
+    } finally {
+      setSavesBusy(false);
+    }
+  };
+
+  const handleExportSaves = async () => {
+    if (!savesFor) return;
+    const dest = await saveFileDialog({
+      defaultPath: `${savesFor.slug || savesFor.id}-saves.zip`,
+      filters: [{ name: 'ZIP Backup', extensions: ['zip'] }],
+    });
+    if (!dest) return;
+    setSavesBusy(true);
+    try {
+      await invokeCmd('export_item_saves', {
+        itemId: savesFor.id,
+        destZip: dest,
+      });
+      onNotify?.('Copia de seguridad de partidas exportada correctamente.', 'success');
+    } catch (err) {
+      onNotify?.(err?.message || String(err), 'error');
+    } finally {
+      setSavesBusy(false);
+    }
   };
 
   const openExePicker = async (item) => {
@@ -300,6 +376,13 @@ export default function LibraryView({ library, onLaunch, onRefresh, onNavigate, 
                       <>
                         <button
                           className="btn lib-icon-btn"
+                          title="Guardados y partidas (importar / exportar)"
+                          onClick={() => openSavesModal(item)}
+                        >
+                          <Save size={14} />
+                        </button>
+                        <button
+                          className="btn lib-icon-btn"
                           title="Seguridad y aislamiento"
                           onClick={() => openIsolationModal(item)}
                         >
@@ -326,6 +409,56 @@ export default function LibraryView({ library, onLaunch, onRefresh, onNavigate, 
               </div>
             );
           })}
+        </div>
+      )}
+
+      {savesFor && (
+        <div className="modal-backdrop" onClick={() => setSavesFor(null)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 520 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 4 }}>
+              <Save size={18} color="#a78bfa" />
+              <h2 className="title" style={{ fontSize: 18 }}>
+                Guardados — {savesFor.title}
+              </h2>
+            </div>
+            <p className="subtitle" style={{ marginBottom: 16 }}>
+              Instala archivos de avance (.zip, .7z, .sav, .dat), haz copias de seguridad o abre la carpeta aislada de partidas de este juego.
+            </p>
+
+            <div className="settings-section" style={{ marginBottom: 16, padding: 14 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--muted)' }}>Carpeta aislada de guardados</span>
+                {savesInfo && (
+                  <span className="badge">
+                    {savesInfo.fileCount} archivos · {(savesInfo.totalBytes / (1024 * 1024)).toFixed(2)} MB
+                  </span>
+                )}
+              </div>
+              <code style={{ fontSize: 11.5, color: 'var(--text-soft)', wordBreak: 'break-all' }}>
+                {savesInfo?.savesDir || 'Cargando...'}
+              </code>
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <button className="btn btn-primary" disabled={savesBusy} onClick={handleImportSaves}>
+                <Upload size={14} /> {savesBusy ? 'Procesando...' : 'Importar / Instalar partida (.zip o archivo)'}
+              </button>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button className="btn" style={{ flex: 1 }} disabled={savesBusy} onClick={handleOpenSavesFolder}>
+                  <FolderOpen size={14} /> Abrir carpeta
+                </button>
+                <button className="btn" style={{ flex: 1 }} disabled={savesBusy} onClick={handleExportSaves}>
+                  <Download size={14} /> Exportar backup (.zip)
+                </button>
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 16 }}>
+              <button className="btn" onClick={() => setSavesFor(null)}>
+                Cerrar
+              </button>
+            </div>
+          </div>
         </div>
       )}
 
