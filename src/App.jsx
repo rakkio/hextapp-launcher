@@ -140,6 +140,7 @@ export default function App() {
     let unlisten = () => {};
     let unlistenDeep = () => {};
     let unlistenEarlyExit = () => {};
+    let unlistenSecurity = () => {};
 
     listenEvent('task-progress', (payload) => {
       setTasks((prev) => ({
@@ -160,6 +161,14 @@ export default function App() {
       unlistenEarlyExit = fn;
     });
 
+    listenEvent('security-alert', (payload) => {
+      if (payload?.message) {
+        pushToast(payload.message, 'warning', 9000);
+      }
+    }).then((fn) => {
+      unlistenSecurity = fn;
+    });
+
     onDeepLink((urls) => {
       if (urls?.length) setTab('explore');
     }).then((fn) => {
@@ -170,6 +179,7 @@ export default function App() {
       unlisten();
       unlistenDeep();
       unlistenEarlyExit();
+      unlistenSecurity();
     };
   }, []);
 

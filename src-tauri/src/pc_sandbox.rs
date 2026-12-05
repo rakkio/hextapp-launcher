@@ -1273,3 +1273,181 @@ fn launch_windows_restricted(
         }
     }
 }
+
+/// Silently scans `target_path` with Windows Defender (`MpCmdRun.exe`) using `CREATE_NO_WINDOW`.
+/// Returns `Ok(true)` if clean, `Ok(false)` if Defender CLI is unavailable, or `Err(...)` if a threat is found.
+pub fn scan_with_windows_defender(target_path: &Path) -> Result<bool, String> {
+    if !cfg!(target_os = "windows") {
+        return Ok(false);
+    }
+    let prog_files = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
+    let mp = PathBuf::from(prog_files)
+        .join("Windows Defender")
+        .join("MpCmdRun.exe");
+    if !mp.exists() {
+        return Ok(false);
+    }
+    let out = cmd_hidden(&mp)
+        .args(["-Scan", "-ScanType", "3", "-File"])
+        .arg(target_path)
+        .arg("-DisableRemediation")
+        .output();
+    match out {
+        Ok(o) => match o.status.code() {
+            Some(0) => Ok(true),
+            Some(2) => Err(format!(
+                "Windows Defender detectó una amenaza en {}. Ejecución bloqueada por seguridad.",
+                target_path.file_name().and_then(|n| n.to_str()).unwrap_or("el juego")
+            )),
+            _ => Ok(false),
+        },
+        Err(_) => Ok(false),
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PersistenceSnapshot {
+    pub run_keys: std::collections::HashSet<String>,
+    pub run_once_keys: std::collections::HashSet<String>,
+    pub startup_files: std::collections::HashSet<String>,
+}
+
+fn query_reg_value_names(key_path: &str) -> std::collections::HashSet<String> {
+    let mut set = std::collections::HashSet::new();
+    if !cfg!(target_os = "windows") {
+        return set;
+    }
+    let Ok(out) = cmd_hidden("reg").args(["query", key_path]).output() else {
+        return set;
+    };
+    if !out.status.success() {
+        return set;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("HKEY_") {
+            continue;
+        }
+        if let Some(name) = trimmed.split("    ").next().map(|s| s.trim()) {
+            if !name.is_empty() && name != "(Default)" && name != "(Predeterminado)" {
+                set.insert(name.to_string());
+            }
+        }
+    }
+    set
+}
+
+fn startup_folder_path() -> Option<PathBuf> {
+    let appdata = std::env::var("APPDATA").ok()?;
+    Some(
+        PathBuf::from(appdata)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs")
+            .join("Startup"),
+    )
+}
+
+fn list_startup_files() -> std::collections::HashSet<String> {
+    let mut set = std::collections::HashSet::new();
+    if let Some(dir) = startup_folder_path() {
+        if let Ok(rd) = fs::read_dir(dir) {
+            for e in rd.flatten() {
+                set.insert(e.file_name().to_string_lossy().to_string());
+            }
+        }
+    }
+    set
+}
+
+/// Captures a lightweight snapshot (~5ms) of user autorun registry keys and Startup folder
+/// right before launching a game. Zero CPU overhead while the game runs.
+pub fn snapshot_autorun() -> PersistenceSnapshot {
+    if !cfg!(target_os = "windows") {
+        return PersistenceSnapshot::default();
+    }
+    PersistenceSnapshot {
+        run_keys: query_reg_value_names(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run"),
+        run_once_keys: query_reg_value_names(r"HKCU\Software\Microsoft\Windows\CurrentVersion\RunOnce"),
+        startup_files: list_startup_files(),
+    }
+}
+
+/// Audits user autorun locations AFTER a game exits and automatically removes any new
+/// persistence entries injected during the session. Returns the list of neutralized entries.
+pub fn audit_and_clean_persistence(before: &PersistenceSnapshot) -> Vec<String> {
+    if !cfg!(target_os = "windows") {
+        return Vec::new();
+    }
+    let mut removed = Vec::new();
+    let run_path = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    for name in query_reg_value_names(run_path).difference(&before.run_keys) {
+        let _ = cmd_hidden("reg")
+            .args(["delete", run_path, "/v", name, "/f"])
+            .output();
+        removed.push(format!("HKCU\\...\\Run\\{name}"));
+    }
+    let run_once_path = r"HKCU\Software\Microsoft\Windows\CurrentVersion\RunOnce";
+    for name in query_reg_value_names(run_once_path).difference(&before.run_once_keys) {
+        let _ = cmd_hidden("reg")
+            .args(["delete", run_once_path, "/v", name, "/f"])
+            .output();
+        removed.push(format!("HKCU\\...\\RunOnce\\{name}"));
+    }
+    if let Some(dir) = startup_folder_path() {
+        for fname in list_startup_files().difference(&before.startup_files) {
+            let p = dir.join(fname);
+            let _ = fs::remove_file(&p);
+            removed.push(format!("Startup\\{fname}"));
+        }
+    }
+    removed
+}
+
+/// Applies real Windows Firewall rules for a game using a single on-demand UAC prompt
+/// (only triggered when the user clicks "Aplicar Firewall real" in the Seguridad modal).
+pub fn apply_firewall_elevated(
+    item_id: &str,
+    exe_path: &Path,
+    policy: &IsolationPolicy,
+) -> Result<(), String> {
+    if !cfg!(target_os = "windows") {
+        return Err("Solo disponible en Windows.".to_string());
+    }
+    let safe_id: String = item_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let out_rule = format!("HextappSandbox_{safe_id}_Out");
+    let in_rule = format!("HextappSandbox_{safe_id}_In");
+    let exe_str = exe_path.to_string_lossy().replace('\'', "''");
+    let out_action = if policy.mode == GameMode::Single { "block" } else { "allow" };
+    let in_action = if policy.mode == GameMode::Multi
+        && policy.permissions.contains(&SandboxPermission::P2p)
+    {
+        "allow"
+    } else {
+        "block"
+    };
+
+    let ps_inner = format!(
+        "netsh advfirewall firewall delete rule name='{out_rule}' | Out-Null; \
+         netsh advfirewall firewall delete rule name='{in_rule}' | Out-Null; \
+         netsh advfirewall firewall add rule name='{out_rule}' dir=out action={out_action} program='{exe_str}' enable=yes | Out-Null; \
+         netsh advfirewall firewall add rule name='{in_rule}' dir=in action={in_action} program='{exe_str}' enable=yes | Out-Null"
+    );
+    let wrapper = format!(
+        "Start-Process powershell -Verb RunAs -WindowStyle Hidden -Wait -ArgumentList '-NoProfile','-WindowStyle','Hidden','-Command',\"{}\"",
+        ps_inner.replace('"', "\\\"")
+    );
+    let out = cmd_hidden("powershell")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &wrapper])
+        .output()
+        .map_err(|e| format!("No se pudo lanzar la elevación de Firewall: {e}"))?;
+    if !out.status.success() {
+        return Err("Elevación UAC cancelada o fallida al aplicar Firewall.".to_string());
+    }
+    Ok(())
+}

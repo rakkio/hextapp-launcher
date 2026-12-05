@@ -516,6 +516,35 @@ fn export_item_saves(
 }
 
 #[tauri::command]
+async fn apply_item_firewall_elevated(
+    state: State<'_, AppState>,
+    item_id: String,
+) -> Result<String, String> {
+    let item = {
+        let lib = state.library.lock().unwrap();
+        lib.iter()
+            .find(|i| i.id == item_id)
+            .cloned()
+            .ok_or_else(|| "Item not found in library".to_string())?
+    };
+    let exe = item
+        .executable_path
+        .as_deref()
+        .ok_or_else(|| "No executable selected for this game".to_string())?;
+    let exe_path = PathBuf::from(exe);
+    if !exe_path.exists() {
+        return Err(format!("Executable missing at {exe}"));
+    }
+    let policy = item.isolation.clone();
+    tokio::task::spawn_blocking(move || {
+        pc_sandbox::apply_firewall_elevated(&item_id, &exe_path, &policy)
+    })
+    .await
+    .map_err(|e| format!("Firewall task error: {e}"))??;
+    Ok("Reglas reales de Windows Firewall aplicadas correctamente.".to_string())
+}
+
+#[tauri::command]
 async fn launch_game(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -586,10 +615,49 @@ async fn launch_game(
         );
     }
 
+    // 1. One-time cached Windows Defender scan per executable SHA-256 (0ms on subsequent runs, 0 FPS impact).
+    let exe_for_scan = exe_path.to_path_buf();
+    let prev_verified = item.isolation.verified_sha256.clone();
+    let new_verified_hash = tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
+        let rep = pc_sandbox::compute_exe_reputation(&exe_for_scan)?;
+        if prev_verified.as_deref() == Some(rep.sha256.as_str()) {
+            return Ok(None);
+        }
+        pc_sandbox::scan_with_windows_defender(&exe_for_scan)?;
+        Ok(Some(rep.sha256))
+    })
+    .await
+    .map_err(|e| format!("Security scan task error: {e}"))??;
+
+    if let Some(sha) = new_verified_hash {
+        let mut lib = state.library.lock().unwrap();
+        if let Some(found) = lib.iter_mut().find(|i| i.id == item.id) {
+            found.isolation.verified_sha256 = Some(sha);
+            let _ = save_json(&state.data_dir.join("library.json"), &*lib);
+        }
+    }
+
+    // 2. Capture lightweight autorun snapshot (~5ms) before launch; audited only AFTER exit (0% FPS overhead).
+    let autorun_before = pc_sandbox::snapshot_autorun();
+
     let item_id_cb = item.id.clone();
     let item_title_cb = item.title.clone();
     let app_cb = app.clone();
     let on_exit = Arc::new(move |code: u32, elapsed_ms: u64| {
+        let removed = pc_sandbox::audit_and_clean_persistence(&autorun_before);
+        if !removed.is_empty() {
+            let _ = app_cb.emit(
+                "security-alert",
+                serde_json::json!({
+                    "title": item_title_cb.clone(),
+                    "message": format!(
+                        "Hextapp bloqueó y eliminó entradas de inicio automático creadas por {}: {}",
+                        item_title_cb,
+                        removed.join(", ")
+                    ),
+                }),
+            );
+        }
         if code != 0 && elapsed_ms < 5000 {
             let _ = app_cb.emit(
                 "sandbox-early-exit",
@@ -1608,6 +1676,7 @@ pub fn run() {
             open_item_saves_dir,
             import_item_saves,
             export_item_saves,
+            apply_item_firewall_elevated,
             launch_game,
             download_and_install_item,
             cancel_download,

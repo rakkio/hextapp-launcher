@@ -39,6 +39,7 @@ export default function LibraryView({ library, onLaunch, onRefresh, onNavigate, 
   const [savesInfo, setSavesInfo] = useState(null);
   const [savesBusy, setSavesBusy] = useState(false);
   const [policyDraft, setPolicyDraft] = useState(DEFAULT_ISOLATION);
+  const [firewallBusy, setFirewallBusy] = useState(false);
   const [repReport, setRepReport] = useState(null);
   const [repLoading, setRepLoading] = useState(false);
   const [capabilities, setCapabilities] = useState({ vmSupported: false, appcontainerSupported: true });
@@ -180,6 +181,23 @@ export default function LibraryView({ library, onLaunch, onRefresh, onNavigate, 
       onNotify?.(err?.message || String(err), 'error');
     } finally {
       setSavesBusy(false);
+    }
+  };
+
+  const applyRealFirewall = async () => {
+    if (!shieldFor) return;
+    setFirewallBusy(true);
+    try {
+      await invokeCmd('set_item_isolation_policy', {
+        itemId: shieldFor.id,
+        isolation: policyDraft,
+      });
+      const msg = await invokeCmd('apply_item_firewall_elevated', { itemId: shieldFor.id });
+      onNotify?.(msg, 'success', 4500);
+    } catch (err) {
+      onNotify?.(err?.message || String(err), 'error', 6000);
+    } finally {
+      setFirewallBusy(false);
     }
   };
 
@@ -603,13 +621,24 @@ export default function LibraryView({ library, onLaunch, onRefresh, onNavigate, 
                 )}
               </div>
 
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 6 }}>
-                <button className="btn" onClick={() => setShieldFor(null)}>
-                  Cancelar
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginTop: 6, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={firewallBusy}
+                  title="Solicita UAC una sola vez para crear reglas reales de Windows Firewall"
+                  onClick={applyRealFirewall}
+                >
+                  <Shield size={13} /> {firewallBusy ? 'Aplicando Firewall...' : 'Aplicar Firewall real (Admin)'}
                 </button>
-                <button className="btn btn-success" onClick={saveIsolationPolicy}>
-                  Guardar política
-                </button>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button className="btn" onClick={() => setShieldFor(null)}>
+                    Cancelar
+                  </button>
+                  <button className="btn btn-success" onClick={saveIsolationPolicy}>
+                    Guardar política
+                  </button>
+                </div>
               </div>
             </div>
           </div>
