@@ -141,6 +141,7 @@ export default function App() {
     let unlistenDeep = () => {};
     let unlistenEarlyExit = () => {};
     let unlistenSecurity = () => {};
+    let unlistenInstaller = () => {};
 
     listenEvent('task-progress', (payload) => {
       setTasks((prev) => ({
@@ -169,6 +170,16 @@ export default function App() {
       unlistenSecurity = fn;
     });
 
+    listenEvent('installer-finished', (payload) => {
+      refreshState();
+      if (payload?.title) {
+        const extra = payload.crackFilesCopied > 0 ? ` (+${payload.crackFilesCopied} archivos de parche aplicados)` : '';
+        pushToast(`¡${payload.title} instalado y listo para jugar!${extra}`, 'success', 6000);
+      }
+    }).then((fn) => {
+      unlistenInstaller = fn;
+    });
+
     onDeepLink((urls) => {
       if (urls?.length) setTab('explore');
     }).then((fn) => {
@@ -180,6 +191,7 @@ export default function App() {
       unlistenDeep();
       unlistenEarlyExit();
       unlistenSecurity();
+      unlistenInstaller();
     };
   }, []);
 

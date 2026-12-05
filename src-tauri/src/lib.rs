@@ -642,6 +642,8 @@ async fn launch_game(
 
     let item_id_cb = item.id.clone();
     let item_title_cb = item.title.clone();
+    let install_root_cb = PathBuf::from(&item.install_path);
+    let was_installer = item.is_installer;
     let app_cb = app.clone();
     let on_exit = Arc::new(move |code: u32, elapsed_ms: u64| {
         let removed = pc_sandbox::audit_and_clean_persistence(&autorun_before);
@@ -658,6 +660,51 @@ async fn launch_game(
                 }),
             );
         }
+
+        // Post-install automation: if we just ran a setup wizard, scan `<install_path>\installed`
+        // (and `C:\Games\<Title>` as fallback), apply any Crack/CODEX/RUNE folder, and switch the
+        // library item automatically to the real game `.exe` so the user can click Play immediately.
+        if was_installer {
+            let installed_sub = pc_sandbox::installer_output_dir(&install_root_cb);
+            let default_games = pc_sandbox::default_installer_target_dir(&item_title_cb);
+            let mut found_exe: Option<models::ExecutableCandidate> = None;
+            for search_dir in [&installed_sub, &default_games, &install_root_cb] {
+                if !search_dir.exists() {
+                    continue;
+                }
+                let cands = detector::scan_pc_executables(search_dir);
+                if let Some(best) = cands.into_iter().find(|c| !c.is_installer) {
+                    found_exe = Some(best);
+                    break;
+                }
+            }
+            if let Some(best) = found_exe {
+                let crack_copied = Path::new(&best.path)
+                    .parent()
+                    .map(|gdir| detector::apply_crack_folder_if_present(&install_root_cb, gdir))
+                    .unwrap_or(0);
+                let app_state = app_cb.state::<AppState>();
+                let mut lib = app_state.library.lock().unwrap();
+                if let Some(entry) = lib.iter_mut().find(|i| i.id == item_id_cb) {
+                    entry.executable_path = Some(best.path.clone());
+                    entry.is_installer = false;
+                    entry.status = "installed".to_string();
+                    entry.isolation.verified_sha256 = None;
+                    let _ = save_json(&app_state.data_dir.join("library.json"), &*lib);
+                }
+                let _ = app_cb.emit(
+                    "installer-finished",
+                    serde_json::json!({
+                        "itemId": item_id_cb.clone(),
+                        "title": item_title_cb.clone(),
+                        "executablePath": best.path,
+                        "crackFilesCopied": crack_copied,
+                    }),
+                );
+                return;
+            }
+        }
+
         if code != 0 && elapsed_ms < 5000 {
             let _ = app_cb.emit(
                 "sandbox-early-exit",

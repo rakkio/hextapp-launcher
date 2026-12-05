@@ -170,12 +170,17 @@ pub fn prepare_sandbox_dirs(
 
 /// Builds a sanitized environment map: strips tokens/SSH keys and redirects profile paths
 /// into the game's isolated sandbox folders instead of the user's real %USERPROFILE%.
+pub fn installer_output_dir(install_path: &Path) -> PathBuf {
+    install_path.join("installed")
+}
+
 pub fn build_clean_env(
     saves_dir: &Path,
     ephemeral_dir: &Path,
     session_dir: Option<&Path>,
     work_dir: Option<&Path>,
     offline: bool,
+    installer_dest: Option<&Path>,
 ) -> HashMap<String, String> {
     let mut env = HashMap::new();
     let keep_vars = [
@@ -232,8 +237,16 @@ pub fn build_clean_env(
     env.insert("TEMP".to_string(), temp.clone());
     env.insert("TMP".to_string(), temp);
     // Force installers/games with requireAdministrator manifests to run inside our
-    // Low-Integrity sandbox without requesting UAC elevation (prevents Error 740).
+    // sandbox without requesting UAC elevation (prevents Error 740).
     env.insert("__COMPAT_LAYER".to_string(), "RunAsInvoker".to_string());
+    if let Some(dest) = installer_dest {
+        // Redirect default Program Files targets for installers so even non-Inno/non-NSIS
+        // wizards default to `<install_path>\installed` instead of `C:\Program Files`.
+        let dest_str = dest.to_string_lossy().to_string();
+        env.insert("PROGRAMFILES".to_string(), dest_str.clone());
+        env.insert("PROGRAMFILES(X86)".to_string(), dest_str.clone());
+        env.insert("PROGRAMW6432".to_string(), dest_str);
+    }
     if offline {
         // Dead-sink proxy for offline/singleplayer mode so HTTP/HTTPS telemetry is
         // blocked cleanly even when the launcher runs without Administrator firewall rights.
@@ -533,18 +546,37 @@ impl SandboxBackend for WindowsRestrictedBackend {
 
     fn launch(&self, ctx: &SandboxLaunchContext<'_>) -> Result<SandboxLaunchResult, String> {
         let (saves_dir, ephemeral_dir, session_dir) = prepare_sandbox_dirs(ctx.data_dir, ctx.item)?;
+        let install_root = Path::new(&ctx.item.install_path);
+        let installer_dest = if ctx.item.is_installer {
+            let dest = installer_output_dir(install_root);
+            let _ = fs::create_dir_all(&dest);
+            Some(dest)
+        } else {
+            None
+        };
+        let installer_args = installer_dest.as_deref().and_then(|dest| {
+            let dest_str = dest.to_string_lossy();
+            match crate::detector::detect_installer_kind(ctx.exe_path) {
+                crate::detector::InstallerKind::InnoSetup => Some(format!(
+                    "/SILENT /NORESTART /NOICONS /SP- /SUPPRESSMSGBOXES \"/DIR={dest_str}\""
+                )),
+                crate::detector::InstallerKind::Nsis => Some(format!("/S /D={dest_str}")),
+                crate::detector::InstallerKind::Generic => None,
+            }
+        });
         let clean_env = build_clean_env(
             &saves_dir,
             &ephemeral_dir,
             session_dir.as_deref(),
             Some(ctx.work_dir),
             ctx.item.isolation.mode == GameMode::Single,
+            installer_dest.as_deref(),
         );
         let mut warnings = Vec::new();
 
         apply_sandbox_acls(
             &ctx.item.title,
-            Path::new(&ctx.item.install_path),
+            install_root,
             ctx.work_dir,
             ctx.item.is_installer,
             &saves_dir,
@@ -562,10 +594,11 @@ impl SandboxBackend for WindowsRestrictedBackend {
         let max_procs = ctx.item.isolation.max_processes.unwrap_or(64).max(4);
         #[cfg(target_os = "windows")]
         let flags = launch_windows_restricted(
-            Path::new(&ctx.item.install_path),
+            install_root,
             ctx.exe_path,
             ctx.work_dir,
             &clean_env,
+            installer_args.as_deref(),
             max_procs,
             ctx.on_exit.clone(),
             &mut warnings,
@@ -699,6 +732,7 @@ impl SandboxBackend for WindowsAppContainerBackend {
             session_dir.as_deref(),
             Some(ctx.work_dir),
             ctx.item.isolation.mode == GameMode::Single,
+            None,
         );
         let mut warnings = Vec::new();
 
@@ -1046,6 +1080,7 @@ fn launch_windows_restricted(
     exe_path: &Path,
     work_dir: &Path,
     clean_env: &HashMap<String, String>,
+    extra_args: Option<&str>,
     max_processes: u32,
     on_exit: Option<Arc<dyn Fn(u32, u64) + Send + Sync>>,
     warnings: &mut Vec<String>,
@@ -1147,7 +1182,11 @@ fn launch_windows_restricted(
                 .encode_wide()
                 .chain(std::iter::once(0))
                 .collect();
-            let mut cmd_line: Vec<u16> = OsStr::new(&format!("\"{}\"", exe_path.display()))
+            let cmd_str = match extra_args {
+                Some(a) if !a.trim().is_empty() => format!("\"{}\" {}", exe_path.display(), a),
+                _ => format!("\"{}\"", exe_path.display()),
+            };
+            let mut cmd_line: Vec<u16> = OsStr::new(&cmd_str)
                 .encode_wide()
                 .chain(std::iter::once(0))
                 .collect();

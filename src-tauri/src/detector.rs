@@ -32,6 +32,97 @@ const IGNORED_EXE_SUBSTRINGS: &[&str] = &[
 
 const INSTALLER_NAMES: &[&str] = &["setup.exe", "install.exe", "installer.exe"];
 
+fn looks_like_installer_name(lower: &str) -> bool {
+    if INSTALLER_NAMES.iter().any(|s| lower == *s) {
+        return true;
+    }
+    lower.starts_with("setup_")
+        || lower.starts_with("setup-")
+        || lower.ends_with("_setup.exe")
+        || lower.ends_with("-setup.exe")
+        || lower.starts_with("install_")
+        || lower.starts_with("install-")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallerKind {
+    InnoSetup,
+    Nsis,
+    Generic,
+}
+
+/// Inspects the first ~512 KB of an installer `.exe` to identify Inno Setup or NSIS
+/// so we can pass silent/target-directory arguments automatically.
+pub fn detect_installer_kind(exe_path: &Path) -> InstallerKind {
+    let Ok(mut f) = fs::File::open(exe_path) else {
+        return InstallerKind::Generic;
+    };
+    use std::io::Read;
+    let mut buf = vec![0u8; 512 * 1024];
+    let n = f.read(&mut buf).unwrap_or(0);
+    let slice = &buf[..n];
+    if slice.windows(10).any(|w| w == b"Inno Setup")
+        || slice.windows(13).any(|w| w == b"JR.Inno.Setup")
+    {
+        return InstallerKind::InnoSetup;
+    }
+    if slice.windows(12).any(|w| w == b"NullsoftInst")
+        || slice.windows(23).any(|w| w == b"Nullsoft Install System")
+    {
+        return InstallerKind::Nsis;
+    }
+    InstallerKind::Generic
+}
+
+const CRACK_DIR_NAMES: &[&str] = &[
+    "crack", "codex", "rune", "skidrow", "flt", "tenoke", "plaza", "goldberg", "nodvd", "hoodlum",
+    "razor1911", "empress",
+];
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> usize {
+    let mut copied = 0usize;
+    let Ok(rd) = fs::read_dir(src) else {
+        return 0;
+    };
+    let _ = fs::create_dir_all(dst);
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let target = dst.join(entry.file_name());
+        if p.is_dir() {
+            copied += copy_dir_recursive(&p, &target);
+        } else if p.is_file() && fs::copy(&p, &target).is_ok() {
+            copied += 1;
+        }
+    }
+    copied
+}
+
+/// Searches `install_root` for common scene crack folders (`Crack/`, `CODEX/`, `RUNE/`, etc.)
+/// and overlays their contents onto `game_dir` after a setup wizard finishes.
+pub fn apply_crack_folder_if_present(install_root: &Path, game_dir: &Path) -> usize {
+    let mut stack = vec![install_root.to_path_buf()];
+    let mut total = 0usize;
+    while let Some(dir) = stack.pop() {
+        if dir == game_dir {
+            continue;
+        }
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if !p.is_dir() || p == game_dir {
+                continue;
+            }
+            let lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if CRACK_DIR_NAMES.iter().any(|c| lower == *c) {
+                total += copy_dir_recursive(&p, game_dir);
+            } else {
+                stack.push(p);
+            }
+        }
+    }
+    total
+}
+
 /// Scans `root` recursively for launchable PC executables, filtering out
 /// common redistributables, crash reporters, and uninstallers.
 pub fn scan_pc_executables(root: &Path) -> Vec<ExecutableCandidate> {
@@ -65,7 +156,7 @@ pub fn scan_pc_executables(root: &Path) -> Vec<ExecutableCandidate> {
                 continue;
             }
 
-            let is_installer = INSTALLER_NAMES.iter().any(|s| lower == *s);
+            let is_installer = looks_like_installer_name(&lower);
             let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
 
             candidates.push(ExecutableCandidate {
