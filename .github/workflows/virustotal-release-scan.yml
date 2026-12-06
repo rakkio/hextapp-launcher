@@ -1,0 +1,114 @@
+name: VirusTotal Release Verification
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to scan (defaults to latest)'
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  virustotal-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Scan release binaries with VirusTotal and update release notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VT_API_KEY: ${{ secrets.VT_API_KEY }}
+          REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || github.event.inputs.tag }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, sys, time, urllib.request
+          from pathlib import Path
+
+          repo = os.environ["REPO"]
+          tag = os.environ.get("RELEASE_TAG", "").strip()
+          gh_token = os.environ["GH_TOKEN"]
+          vt_key = os.environ.get("VT_API_KEY", "").strip()
+
+          gh_headers = {
+              "Authorization": f"Bearer {gh_token}",
+              "Accept": "application/vnd.github+json",
+              "User-Agent": "hextapp-vt-workflow",
+          }
+
+          rel_url = (
+              f"https://api.github.com/repos/{repo}/releases/tags/{tag}"
+              if tag
+              else f"https://api.github.com/repos/{repo}/releases/latest"
+          )
+          req = urllib.request.Request(rel_url, headers=gh_headers)
+          with urllib.request.urlopen(req) as r:
+              rel = json.loads(r.read().decode())
+
+          assets = [
+              a for a in rel.get("assets", [])
+              if a["name"].lower().endswith((".exe", ".msi", ".apk", ".dmg", ".appimage", ".deb"))
+          ]
+          if not assets:
+              print("No binary assets to scan.")
+              sys.exit(0)
+
+          import subprocess
+          rows = []
+          for a in assets:
+              name = a["name"]
+              url = a["browser_download_url"]
+              dst = Path("/tmp") / name
+              subprocess.run(["curl", "-fsSL", "-o", str(dst), url], check=True)
+              sha = hashlib.sha256(dst.read_bytes()).hexdigest().lower()
+              status = "Pending VT API key"
+              if vt_key and dst.stat().st_size <= 32 * 1024 * 1024:
+                  chk = subprocess.run(
+                      ["curl", "-sS", "-w", "\n%{http_code}", "-H", f"x-apikey: {vt_key}",
+                       f"https://www.virustotal.com/api/v3/files/{sha}"],
+                      capture_output=True, text=True
+                  )
+                  code = chk.stdout.strip().splitlines()[-1] if chk.stdout.strip() else "000"
+                  if code == "200":
+                      body = "\n".join(chk.stdout.strip().splitlines()[:-1])
+                      stats = json.loads(body).get("data", {}).get("attributes", {}).get("last_analysis_stats", {})
+                      status = f"Scanned ({stats.get('malicious', 0)} malicious)"
+                  elif code == "404":
+                      up = subprocess.run(
+                          ["curl", "-sS", "-w", "\n%{http_code}", "-X", "POST",
+                           "-H", f"x-apikey: {vt_key}",
+                           "-F", f"file=@{dst}",
+                           "https://www.virustotal.com/api/v3/files"],
+                          capture_output=True, text=True
+                      )
+                      up_code = up.stdout.strip().splitlines()[-1] if up.stdout.strip() else "000"
+                      status = "Submitted to VT" if up_code in ("200", "201") else f"VT HTTP {up_code}"
+                      time.sleep(16)
+                  else:
+                      status = f"VT HTTP {code}"
+              vt_link = f"https://www.virustotal.com/gui/file/{sha}"
+              rows.append(f"| `{name}` | `{sha}` | [{status}]({vt_link}) |")
+              dst.unlink(missing_ok=True)
+
+          marker = "### Verificacion de Seguridad (SHA-256 & VirusTotal)"
+          table = (
+              f"\n\n---\n{marker}\n"
+              "| Archivo | SHA-256 | VirusTotal |\n"
+              "|---|---|---|\n" + "\n".join(rows) + "\n"
+          )
+          old_body = rel.get("body") or ""
+          if marker in old_body:
+              old_body = old_body.split("---\n" + marker)[0].rstrip()
+          new_body = old_body + table
+
+          patch_req = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/releases/{rel['id']}",
+              data=json.dumps({"body": new_body}).encode(),
+              headers={**gh_headers, "Content-Type": "application/json"},
+              method="PATCH",
+          )
+          with urllib.request.urlopen(patch_req) as r:
+              print("Release notes updated:", r.status)
+          PY
