@@ -140,21 +140,67 @@ pub fn extract_archive(archive_path: &Path, output_dir: &Path) -> Result<Vec<Pat
 }
 
 fn extract_iso(iso_path: &Path, output_dir: &Path) -> Result<Vec<PathBuf>, String> {
-    let mut cmd = std::process::Command::new("tar");
-    cmd.arg("-xf").arg(iso_path).arg("-C").arg(output_dir);
+    let iso_size = fs::metadata(iso_path).map(|m| m.len()).unwrap_or(0);
+    // Windows `bsdtar` (`tar -xf`) fails on modern UDF 2.50 / >4 GB scene ISOs
+    // (CODEX, RUNE, EMPRESS, etc.). Use `tar` only for small ISO9660 images, and
+    // use Windows' native kernel Mount-DiskImage + robocopy for >= 4 GB or as fallback.
+    if iso_size < 4 * 1024 * 1024 * 1024 {
+        let mut cmd = std::process::Command::new("tar");
+        cmd.arg("-xf").arg(iso_path).arg("-C").arg(output_dir);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                let files = collect_files(output_dir)?;
+                if !files.is_empty() {
+                    return Ok(files);
+                }
+            }
+        }
+    }
+
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
+        let esc = |s: &str| s.replace('\'', "''");
+        let iso_s = esc(&iso_path.to_string_lossy());
+        let out_s = esc(&output_dir.to_string_lossy());
+        let ps = format!(
+            "$ErrorActionPreference = 'Stop'; \
+             $img = Mount-DiskImage -ImagePath '{iso_s}' -PassThru; \
+             try {{ \
+               $drive = $null; \
+               for ($i = 0; $i -lt 20 -and -not $drive; $i++) {{ \
+                 Start-Sleep -Milliseconds 250; \
+                 $vol = Get-Volume -DiskImage $img -ErrorAction SilentlyContinue | Select-Object -First 1; \
+                 if ($vol -and $vol.DriveLetter) {{ $drive = \"$($vol.DriveLetter):\\\" }} \
+               }}; \
+               if (-not $drive) {{ throw 'No se pudo asignar letra de unidad a la ISO.' }}; \
+               New-Item -ItemType Directory -Force -Path '{out_s}' | Out-Null; \
+               & robocopy $drive '{out_s}' /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NC /NS | Out-Null; \
+               if ($LASTEXITCODE -ge 8) {{ throw \"robocopy falló con código $LASTEXITCODE\" }} \
+             }} finally {{ \
+               Dismount-DiskImage -ImagePath '{iso_s}' -ErrorAction SilentlyContinue | Out-Null \
+             }}"
+        );
+        let mut cmd = std::process::Command::new("powershell");
+        cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps]);
         cmd.creation_flags(0x0800_0000);
+        let out = cmd
+            .output()
+            .map_err(|e| format!("Failed to mount/extract ISO via PowerShell: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("ISO extraction failed: {stderr}"));
+        }
+        return collect_files(output_dir);
     }
-    let out = cmd
-        .output()
-        .map_err(|e| format!("Failed to invoke tar for ISO extraction: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("ISO extraction failed: {stderr}"));
-    }
-    collect_files(output_dir)
+
+    #[cfg(not(target_os = "windows"))]
+    Err("ISO extraction failed with tar on this OS.".to_string())
 }
 
 fn extract_solid_archive(archive_path: &Path, output_dir: &Path) -> Result<Vec<PathBuf>, String> {

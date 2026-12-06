@@ -195,6 +195,9 @@ pub fn build_clean_env(
         "NUMBER_OF_PROCESSORS",
         "USERNAME",
         "USERDOMAIN",
+        "COMMONPROGRAMFILES",
+        "COMMONPROGRAMFILES(X86)",
+        "COMMONPROGRAMW6432",
     ];
     for key in keep_vars {
         if let Ok(val) = std::env::var(key) {
@@ -561,7 +564,8 @@ impl SandboxBackend for WindowsRestrictedBackend {
                     "/SILENT /NORESTART /NOICONS /SP- /SUPPRESSMSGBOXES \"/DIR={dest_str}\""
                 )),
                 crate::detector::InstallerKind::Nsis => Some(format!("/S /D={dest_str}")),
-                crate::detector::InstallerKind::Generic => None,
+                crate::detector::InstallerKind::InstallShield
+                | crate::detector::InstallerKind::Generic => None,
             }
         });
         let clean_env = build_clean_env(
@@ -709,7 +713,171 @@ fn xml_escape(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+/// Runs game setup wizards (InstallShield, Inno Setup, NSIS, Generic) in a compatible
+/// user context so legacy installers (like InstallShield IKernel/COM engines) do not fail
+/// with error -6006 under Low-Integrity/AppContainer tokens. Inno Setup and NSIS are run
+/// silently into `<install_path>\installed` automatically; InstallShield/Generic run with
+/// the real Windows environment and automatic UAC elevation fallback (error 740).
+fn launch_installer_compatible(ctx: &SandboxLaunchContext<'_>) -> Result<SandboxLaunchResult, String> {
+    let (saves_dir, ephemeral_dir, _session_dir) = prepare_sandbox_dirs(ctx.data_dir, ctx.item)?;
+    let install_root = Path::new(&ctx.item.install_path);
+    let dest = installer_output_dir(install_root);
+    let _ = fs::create_dir_all(&dest);
+
+    let kind = crate::detector::detect_installer_kind(ctx.exe_path);
+    let dest_str = dest.to_string_lossy().to_string();
+    let silent_args: Vec<String> = match kind {
+        crate::detector::InstallerKind::InnoSetup => vec![
+            "/SILENT".to_string(),
+            "/NORESTART".to_string(),
+            "/NOICONS".to_string(),
+            "/SP-".to_string(),
+            "/SUPPRESSMSGBOXES".to_string(),
+            format!("/DIR={dest_str}"),
+        ],
+        crate::detector::InstallerKind::Nsis => {
+            vec!["/S".to_string(), format!("/D={dest_str}")]
+        }
+        crate::detector::InstallerKind::InstallShield
+        | crate::detector::InstallerKind::Generic => Vec::new(),
+    };
+
+    let mut warnings = Vec::new();
+    match kind {
+        crate::detector::InstallerKind::InnoSetup | crate::detector::InstallerKind::Nsis => {
+            warnings.push(
+                "Instalación automática en progreso... Al terminar, el juego quedará listo para jugar en Sandbox."
+                    .to_string(),
+            );
+        }
+        crate::detector::InstallerKind::InstallShield
+        | crate::detector::InstallerKind::Generic => {
+            warnings.push(
+                "Asistente de instalación iniciado en modo compatible. Al finalizar, Hextapp detectará el juego, aplicará el parche y activará el Sandbox automáticamente."
+                    .to_string(),
+            );
+        }
+    }
+
+    // Ensure install_root is at Medium integrity (not Low from an older sandbox run)
+    // so InstallShield/legacy setups can read CAB files and write temp logs cleanly.
+    if cfg!(target_os = "windows") {
+        let _ = cmd_hidden("icacls")
+            .arg(install_root)
+            .args(["/setintegritylevel", "(OI)(CI)Medium", "/Q"])
+            .output();
+    }
+
+    let started = Instant::now();
+    let on_exit = ctx.on_exit.clone();
+    let exe_owned = ctx.exe_path.to_path_buf();
+    let work_owned = ctx.work_dir.to_path_buf();
+
+    let spawn_elevated = |exe: &Path, wd: &Path, args: &[String]| -> Result<std::process::Child, String> {
+        let esc = |s: &str| s.replace('\'', "''");
+        let exe_s = esc(&exe.to_string_lossy());
+        let wd_s = esc(&wd.to_string_lossy());
+        let ps_script = if args.is_empty() {
+            format!(
+                "$p = Start-Process -FilePath '{exe_s}' -WorkingDirectory '{wd_s}' -Verb RunAs -PassThru; if ($p) {{ $p.WaitForExit(); exit $p.ExitCode }}"
+            )
+        } else {
+            let arg_list = args
+                .iter()
+                .map(|a| format!("'{}'", esc(a)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "$p = Start-Process -FilePath '{exe_s}' -WorkingDirectory '{wd_s}' -ArgumentList @({arg_list}) -Verb RunAs -PassThru; if ($p) {{ $p.WaitForExit(); exit $p.ExitCode }}"
+            )
+        };
+        cmd_hidden("powershell")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_script])
+            .spawn()
+            .map_err(|pe| format!("No se pudo lanzar el instalador elevado: {pe}"))
+    };
+
+    // Legacy InstallShield wizards (e.g. GTA San Andreas, NFS, etc.) MUST run elevated
+    // so they can extract ENGINE32.CAB / IKernel.exe into Common Files\InstallShield
+    // without failing with Error -6006.
+    let must_elevate = cfg!(target_os = "windows")
+        && kind == crate::detector::InstallerKind::InstallShield;
+
+    if must_elevate {
+        let mut ps_child = spawn_elevated(&exe_owned, &work_owned, &silent_args)?;
+        std::thread::spawn(move || {
+            let code = ps_child
+                .wait()
+                .ok()
+                .and_then(|s| s.code())
+                .map(|c| c as u32)
+                .unwrap_or(0);
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            if let Some(cb) = on_exit {
+                cb(code, elapsed_ms);
+            }
+        });
+    } else {
+        let mut cmd = Command::new(&exe_owned);
+        cmd.current_dir(&work_owned);
+        if !silent_args.is_empty() {
+            cmd.args(&silent_args);
+        }
+
+        match cmd.spawn() {
+            Ok(mut child) => {
+                std::thread::spawn(move || {
+                    let code = child
+                        .wait()
+                        .ok()
+                        .and_then(|s| s.code())
+                        .map(|c| c as u32)
+                        .unwrap_or(0);
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    if let Some(cb) = on_exit {
+                        cb(code, elapsed_ms);
+                    }
+                });
+            }
+            Err(e) if cfg!(target_os = "windows") && e.raw_os_error() == Some(740) => {
+                let mut ps_child = spawn_elevated(&exe_owned, &work_owned, &silent_args)?;
+                std::thread::spawn(move || {
+                    let code = ps_child
+                        .wait()
+                        .ok()
+                        .and_then(|s| s.code())
+                        .map(|c| c as u32)
+                        .unwrap_or(0);
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    if let Some(cb) = on_exit {
+                        cb(code, elapsed_ms);
+                    }
+                });
+            }
+            Err(e) => {
+                return Err(format!("No se pudo iniciar el instalador: {e}"));
+            }
+        }
+    }
+
+    Ok(SandboxLaunchResult {
+        backend_used: "installer-compat".to_string(),
+        mode: ctx.item.isolation.mode,
+        permissions_active: ctx.item.isolation.permissions.clone(),
+        saves_dir: saves_dir.to_string_lossy().to_string(),
+        ephemeral_dir: ephemeral_dir.to_string_lossy().to_string(),
+        firewall_applied: false,
+        restricted_token_applied: false,
+        low_integrity_applied: false,
+        ui_limits_applied: false,
+        warnings,
+    })
+}
+
 pub fn launch_with_policy(ctx: &SandboxLaunchContext<'_>) -> Result<SandboxLaunchResult, String> {
+    if ctx.item.is_installer && ctx.item.isolation.backend != SandboxBackendKind::Vm {
+        return launch_installer_compatible(ctx);
+    }
     match ctx.item.isolation.backend {
         SandboxBackendKind::Restricted => WindowsRestrictedBackend.launch(ctx),
         SandboxBackendKind::AppContainer => WindowsAppContainerBackend.launch(ctx),
@@ -771,6 +939,19 @@ impl SandboxBackend for WindowsAppContainerBackend {
 }
 
 #[cfg(target_os = "windows")]
+fn needs_single_core_affinity(exe_path: &Path) -> bool {
+    let lower = exe_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "gta_sa.exe" | "gtasa.exe" | "gta-vc.exe" | "gta3.exe"
+    )
+}
+
+#[cfg(target_os = "windows")]
 fn launch_windows_appcontainer(
     item: &LibraryItem,
     exe_path: &Path,
@@ -800,9 +981,9 @@ fn launch_windows_appcontainer(
         AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicUIRestrictions,
         JobObjectExtendedLimitInformation, SetInformationJobObject,
         JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOB_OBJECT_UILIMIT_EXITWINDOWS, JOB_OBJECT_UILIMIT_READCLIPBOARD,
-        JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
+        JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_AFFINITY,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_UILIMIT_EXITWINDOWS,
+        JOB_OBJECT_UILIMIT_READCLIPBOARD, JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
     };
     use windows::Win32::System::Threading::{
         CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
@@ -1099,9 +1280,9 @@ fn launch_windows_restricted(
         AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicUIRestrictions,
         JobObjectExtendedLimitInformation, SetInformationJobObject,
         JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOB_OBJECT_UILIMIT_EXITWINDOWS, JOB_OBJECT_UILIMIT_READCLIPBOARD,
-        JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
+        JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_AFFINITY,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_UILIMIT_EXITWINDOWS,
+        JOB_OBJECT_UILIMIT_READCLIPBOARD, JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
     };
     use windows::Win32::System::Threading::{
         CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess, OpenProcessToken,
@@ -1117,6 +1298,12 @@ fn launch_windows_restricted(
         job_info.BasicLimitInformation.LimitFlags =
             JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
         job_info.BasicLimitInformation.ActiveProcessLimit = max_processes;
+        if needs_single_core_affinity(exe_path) {
+            // Classic RenderWare GTA titles (gta_sa.exe, gta-vc.exe, gta3.exe) suffer from
+            // a multi-core DirectInput8 mouse freeze on Windows 10/11 unless pinned to core 0.
+            job_info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_AFFINITY;
+            job_info.BasicLimitInformation.Affinity = 1;
+        }
 
         if let Err(e) = SetInformationJobObject(
             job,

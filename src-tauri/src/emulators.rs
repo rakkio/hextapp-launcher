@@ -1,4 +1,4 @@
-use crate::models::{EmulatorStatus, RegistryDesktopTarget, RegistryRoot};
+use crate::models::{EmulatorInputMode, EmulatorStatus, RegistryDesktopTarget, RegistryRoot};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -40,12 +40,51 @@ pub fn list_emulator_statuses(emulators_dir: &Path) -> Result<Vec<EmulatorStatus
         });
         let installed = exe_path.as_ref().map(|p| p.exists()).unwrap_or(false);
 
-        let missing_bios: Vec<String> = emu
-            .bios_files
-            .iter()
-            .filter(|f| !bios_root.join(f).exists())
-            .cloned()
-            .collect();
+        let has_matching_bios_in = |dir: &Path| -> bool {
+            let Ok(rd) = fs::read_dir(dir) else {
+                return false;
+            };
+            rd.flatten().any(|e| {
+                let p = e.path();
+                if !p.is_file() {
+                    return false;
+                }
+                let ext_ok = p
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "bin" | "rom"))
+                    .unwrap_or(false);
+                if !ext_ok {
+                    return false;
+                }
+                let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+                match emu.id.as_str() {
+                    "pcsx2" => size >= 2 * 1024 * 1024,
+                    "duckstation" => size >= 256 * 1024 && size <= 1024 * 1024,
+                    _ => size > 0,
+                }
+            })
+        };
+
+        let emu_bios_dir = target
+            .and_then(|t| t.bios_dir_rel_path.as_ref())
+            .map(|rel| emulator_install_dir(emulators_dir, &emu.id).join(rel));
+
+        let any_valid_bios = has_matching_bios_in(&bios_root)
+            || emu_bios_dir
+                .as_deref()
+                .map(has_matching_bios_in)
+                .unwrap_or(false);
+
+        let missing_bios: Vec<String> = if any_valid_bios {
+            Vec::new()
+        } else {
+            emu.bios_files
+                .iter()
+                .filter(|f| !bios_root.join(f).exists())
+                .cloned()
+                .collect()
+        };
 
         out.push(EmulatorStatus {
             id: emu.id.clone(),
@@ -121,11 +160,39 @@ async fn ensure_retroarch_core(
     Ok(core_path)
 }
 
+/// Applies the selected input profile (Keyboard or Gamepad) to every currently installed
+/// desktop emulator so switching modes takes effect immediately.
+pub fn apply_input_profile_to_all_installed(
+    emulators_dir: &Path,
+    mode: EmulatorInputMode,
+) -> Result<usize, String> {
+    let reg = load_registry()?;
+    let os_key = current_os_key();
+    let mut updated = 0usize;
+    for emu in reg.emulators.values() {
+        let Some(target) = emu.desktop.get(os_key) else {
+            continue;
+        };
+        let install_dir = emulator_install_dir(emulators_dir, &emu.id);
+        let exe_path = install_dir.join(&target.executable_rel_path);
+        if !exe_path.exists() {
+            continue;
+        }
+        let exe_dir = exe_path.parent().unwrap_or(&install_dir);
+        if crate::emulator_input::apply_input_profile(&emu.id, &install_dir, exe_dir, mode).is_ok()
+        {
+            updated += 1;
+        }
+    }
+    Ok(updated)
+}
+
 /// Launches a retro game ROM using the emulator configured for `console_slug`.
 pub async fn launch_retro_rom(
     emulators_dir: &Path,
     console_slug: &str,
     rom_path: &Path,
+    input_mode: EmulatorInputMode,
 ) -> Result<(), String> {
     let reg = load_registry()?;
     let system = reg
@@ -170,6 +237,39 @@ pub async fn launch_retro_rom(
                 }
             }
         }
+        // If this emulator strictly requires a BIOS (PCSX2, DuckStation), verify at least
+        // one BIOS file exists so we show a clear guidance toast instead of failing silently.
+        if emu.requires_bios {
+            let has_bios = fs::read_dir(&emu_bios)
+                .ok()
+                .map(|rd| {
+                    rd.flatten().any(|e| {
+                        e.path().is_file()
+                            && e.path()
+                                .extension()
+                                .and_then(|s| s.to_str())
+                                .map(|ext| {
+                                    matches!(
+                                        ext.to_ascii_lowercase().as_str(),
+                                        "bin" | "rom" | "mec" | "nvm"
+                                    )
+                                })
+                                .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false);
+            if !has_bios {
+                let sample = emu
+                    .bios_files
+                    .first()
+                    .map(|s| s.as_str())
+                    .unwrap_or("bios.bin");
+                return Err(format!(
+                    "{} requiere un archivo de BIOS (ej. {sample}). Ve a la pestaña Emuladores → 'Importar BIOS' para cargarlo.",
+                    emu.name
+                ));
+            }
+        }
     }
 
     let rom_str = rom_path.to_string_lossy().to_string();
@@ -203,9 +303,12 @@ pub async fn launch_retro_rom(
         }
     }
 
+    let exe_dir = exe_path.parent().unwrap_or(&install_dir);
+    let _ = crate::emulator_input::apply_input_profile(&emu.id, &install_dir, exe_dir, input_mode);
+
     Command::new(&exe_path)
         .args(&args)
-        .current_dir(exe_path.parent().unwrap_or(&install_dir))
+        .current_dir(exe_dir)
         .spawn()
         .map_err(|e| format!("Failed to launch {}: {e}", emu.name))?;
 

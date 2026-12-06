@@ -1,7 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Clock,
   Compass,
+  Copy,
   Download,
+  ExternalLink,
   FileCode2,
   FolderCog,
   FolderOpen,
@@ -10,8 +13,10 @@ import {
   Play,
   Save,
   Shield,
+  Star,
   Trash2,
   Upload,
+  Wrench,
 } from 'lucide-react';
 import { invokeCmd, openFileDialog, saveFileDialog } from '../lib/tauriBridge.js';
 import { useI18n } from '../lib/i18n.js';
@@ -30,7 +35,15 @@ const DEFAULT_ISOLATION = {
   maxProcesses: 64,
 };
 
-export default function LibraryView({ library, onLaunch, onRefresh, onNavigate, onNotify }) {
+function formatPlaytime(seconds) {
+  if (!seconds || seconds < 60) return null;
+  const hrs = Math.floor(seconds / 3600);
+  const mins = Math.floor((seconds % 3600) / 60);
+  if (hrs > 0) return `${hrs}h ${mins}m`;
+  return `${mins}m`;
+}
+
+export default function LibraryView({ library, onLaunch, onRefresh, onNavigate, onNotify, onOpenContextMenu }) {
   const { t } = useI18n();
   const [pickingFor, setPickingFor] = useState(null);
   const [candidates, setCandidates] = useState([]);
@@ -43,6 +56,8 @@ export default function LibraryView({ library, onLaunch, onRefresh, onNavigate, 
   const [firewallBusy, setFirewallBusy] = useState(false);
   const [repReport, setRepReport] = useState(null);
   const [repLoading, setRepLoading] = useState(false);
+  const [redistItems, setRedistItems] = useState([]);
+  const [redistBusy, setRedistBusy] = useState(false);
   const [capabilities, setCapabilities] = useState({ vmSupported: false, appcontainerSupported: true });
   const [filterType, setFilterType] = useState('all');
   const [filterQuery, setFilterQuery] = useState('');
@@ -87,6 +102,10 @@ export default function LibraryView({ library, onLaunch, onRefresh, onNavigate, 
       permissions: item.isolation?.permissions || [],
     });
     setRepReport(null);
+    setRedistItems([]);
+    invokeCmd('find_game_redistributables', { itemId: item.id })
+      .then((list) => Array.isArray(list) && setRedistItems(list))
+      .catch(() => {});
     if (item.executablePath) {
       setRepLoading(true);
       try {
@@ -245,17 +264,160 @@ export default function LibraryView({ library, onLaunch, onRefresh, onNavigate, 
     onRefresh();
   };
 
-  const filteredLibrary = library.filter((item) => {
-    if (filterType !== 'all' && item.itemType !== filterType) return false;
-    if (filterQuery.trim()) {
-      const q = filterQuery.trim().toLowerCase();
-      return (
-        item.title?.toLowerCase().includes(q) ||
-        item.executablePath?.toLowerCase().includes(q)
+  const toggleFavorite = async (item) => {
+    try {
+      const nowFav = await invokeCmd('toggle_favorite_item', { itemId: item.id });
+      await onRefresh();
+      onNotify?.(
+        nowFav ? `★ ${item.title} añadido a Favoritos.` : `${item.title} quitado de Favoritos.`,
+        'info',
+        2600
+      );
+    } catch (err) {
+      onNotify?.(err?.message || String(err), 'error');
+    }
+  };
+
+  const installRedistributables = async (item) => {
+    setRedistBusy(true);
+    try {
+      const msg = await invokeCmd('install_game_redistributables', { itemId: item.id });
+      onNotify?.(msg, 'success', 5500);
+    } catch (err) {
+      onNotify?.(err?.message || String(err), 'warning', 5000);
+    } finally {
+      setRedistBusy(false);
+    }
+  };
+
+  const openGameFolder = async (item) => {
+    try {
+      await invokeCmd('open_install_folder', { itemId: item.id });
+    } catch (err) {
+      onNotify?.(err?.message || String(err), 'error');
+    }
+  };
+
+  const createShortcut = async (item) => {
+    try {
+      await invokeCmd('create_desktop_shortcut', { itemId: item.id });
+      onNotify?.(`Acceso directo de "${item.title}" creado en el Escritorio.`, 'success', 4000);
+    } catch (err) {
+      onNotify?.(err?.message || String(err), 'error');
+    }
+  };
+
+  const openCardContextMenu = (e, item) => {
+    if (!onOpenContextMenu) return;
+    const isPc = item.itemType === 'pc';
+    const items = [
+      {
+        id: 'play',
+        label: item.isInstaller ? t('runSetup') : isPc ? 'Jugar (Sandbox Offline)' : 'Jugar',
+        icon: Play,
+        onClick: () => launchWithMode(item, 'single'),
+      },
+    ];
+    if (isPc && !item.isInstaller) {
+      items.push({
+        id: 'play-online',
+        label: 'Jugar Online (Sandbox)',
+        icon: Globe,
+        onClick: () => launchWithMode(item, 'multi'),
+      });
+    }
+    items.push(
+      {
+        id: 'fav',
+        label: item.isFavorite ? 'Quitar de Favoritos' : 'Añadir a Favoritos',
+        icon: Star,
+        onClick: () => toggleFavorite(item),
+      },
+      { divider: true },
+      {
+        id: 'folder',
+        label: 'Abrir carpeta de instalación',
+        icon: FolderOpen,
+        onClick: () => openGameFolder(item),
+      }
+    );
+    if (item.executablePath && !item.isInstaller) {
+      items.push({
+        id: 'shortcut',
+        label: 'Crear acceso directo en Escritorio',
+        icon: ExternalLink,
+        onClick: () => createShortcut(item),
+      });
+    }
+    if (isPc) {
+      items.push(
+        {
+          id: 'saves',
+          label: 'Partidas guardadas (Saves)',
+          icon: Save,
+          onClick: () => openSavesModal(item),
+        },
+        {
+          id: 'shield',
+          label: 'Escudo Sandbox y Seguridad',
+          icon: Shield,
+          onClick: () => openIsolationModal(item),
+        },
+        {
+          id: 'exe',
+          label: 'Cambiar .exe / Extraer .ISO',
+          icon: FolderCog,
+          onClick: () => openExePicker(item),
+        },
+        {
+          id: 'redist',
+          label: 'Instalar VC++ / DirectX (_CommonRedist)',
+          icon: Wrench,
+          onClick: () => installRedistributables(item),
+        }
       );
     }
-    return true;
-  });
+    items.push(
+      {
+        id: 'copy-path',
+        label: 'Copiar ruta del juego',
+        icon: Copy,
+        onClick: () => {
+          navigator.clipboard?.writeText(item.executablePath || item.installPath || '');
+          onNotify?.('Ruta copiada al portapapeles.', 'info', 2200);
+        },
+      },
+      { divider: true },
+      {
+        id: 'remove',
+        label: 'Desinstalar / Eliminar',
+        icon: Trash2,
+        danger: true,
+        onClick: () => removeItem(item),
+      }
+    );
+
+    onOpenContextMenu(e, {
+      header: item.title,
+      sub: item.itemType === 'retro' ? `Retro · ${item.consoleSlug}` : item.itemType.toUpperCase(),
+      items,
+    });
+  };
+
+  const filteredLibrary = library
+    .filter((item) => {
+      if (filterType === 'favorites' && !item.isFavorite) return false;
+      if (filterType !== 'all' && filterType !== 'favorites' && item.itemType !== filterType) return false;
+      if (filterQuery.trim()) {
+        const q = filterQuery.trim().toLowerCase();
+        return (
+          item.title?.toLowerCase().includes(q) ||
+          item.executablePath?.toLowerCase().includes(q)
+        );
+      }
+      return true;
+    })
+    .sort((a, b) => Number(Boolean(b.isFavorite)) - Number(Boolean(a.isFavorite)));
 
   return (
     <div>
@@ -266,14 +428,14 @@ export default function LibraryView({ library, onLaunch, onRefresh, onNavigate, 
         </div>
         {library.length > 0 && (
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-            {['all', 'pc', 'retro', 'android'].map((ft) => (
+            {['all', 'favorites', 'pc', 'retro', 'android'].map((ft) => (
               <button
                 key={ft}
                 className={`btn ${filterType === ft ? 'btn-primary' : ''}`}
                 style={{ padding: '6px 11px', fontSize: 12 }}
                 onClick={() => setFilterType(ft)}
               >
-                {ft === 'all' ? 'Todos' : ft.toUpperCase()}
+                {ft === 'all' ? 'Todos' : ft === 'favorites' ? '★ Favoritos' : ft.toUpperCase()}
               </button>
             ))}
             <input
@@ -327,8 +489,13 @@ export default function LibraryView({ library, onLaunch, onRefresh, onNavigate, 
                 : mode === 'multi'
                 ? 'Sandbox · Online'
                 : 'Sandbox';
+            const playtimeText = formatPlaytime(item.playtimeSeconds);
             return (
-              <div className="lib-card" key={item.id}>
+              <div
+                className="lib-card"
+                key={item.id}
+                onContextMenu={(e) => openCardContextMenu(e, item)}
+              >
                 <div className="lib-cover-wrap">
                   {item.coverUrl ? (
                     <img className="lib-cover-img" src={item.coverUrl} alt={item.title} loading="lazy" />
@@ -370,9 +537,36 @@ export default function LibraryView({ library, onLaunch, onRefresh, onNavigate, 
                   </h3>
                   <div className="lib-exe-chip" title={item.executablePath || t('noExeSelected')}>
                     <FileCode2 size={12} style={{ flexShrink: 0 }} />
-                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', flex: 1 }}>
                       {item.executablePath ? exeBasename(item.executablePath) : t('noExeSelected')}
                     </span>
+                    {playtimeText && (
+                      <span
+                        title="Tiempo total jugado"
+                        style={{ display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: 11, color: '#a78bfa', flexShrink: 0 }}
+                      >
+                        <Clock size={11} /> {playtimeText}
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      title={item.isFavorite ? 'Quitar de Favoritos' : 'Añadir a Favoritos'}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        toggleFavorite(item);
+                      }}
+                      style={{
+                        background: 'transparent',
+                        border: 0,
+                        padding: 0,
+                        cursor: 'pointer',
+                        display: 'inline-flex',
+                        color: item.isFavorite ? '#fbbf24' : 'var(--muted)',
+                        flexShrink: 0,
+                      }}
+                    >
+                      <Star size={13} fill={item.isFavorite ? '#fbbf24' : 'none'} />
+                    </button>
                   </div>
                   <div className="lib-actions-row">
                     <button
@@ -598,6 +792,27 @@ export default function LibraryView({ library, onLaunch, onRefresh, onNavigate, 
                   style={{ width: 120 }}
                 />
               </div>
+
+              {redistItems.length > 0 && (
+                <div className="card" style={{ padding: 10, fontSize: 11.5, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+                  <div>
+                    <div style={{ fontWeight: 700, color: '#34d399' }}>
+                      Redistribuibles detectados ({redistItems.length})
+                    </div>
+                    <div className="subtitle" style={{ fontSize: 11 }}>
+                      {Array.from(new Set(redistItems.map((r) => r.kind))).join(' · ')} — instala en 1 clic si falta alguna DLL.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={redistBusy}
+                    onClick={() => installRedistributables(shieldFor)}
+                  >
+                    <Wrench size={13} /> {redistBusy ? 'Instalando...' : 'Instalar VC++ / DirectX'}
+                  </button>
+                </div>
+              )}
 
               <div className="card" style={{ padding: 10, fontSize: 11 }}>
                 <div style={{ fontWeight: 700, marginBottom: 4 }}>Reputación SHA-256</div>

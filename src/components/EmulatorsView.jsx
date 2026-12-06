@@ -5,6 +5,7 @@ import {
   Download,
   FileKey2,
   Gamepad2,
+  Keyboard,
   Play,
   RefreshCw,
   Smartphone,
@@ -23,11 +24,28 @@ const EMULATOR_SYSTEMS = {
   'android-adb': { label: 'ANDROID / ADB', mark: 'ADB', icon: Smartphone, theme: 'android' },
 };
 
-export default function EmulatorsView({ emulators, busyId, onInstallEmulator, onRefresh, onNotify }) {
+export default function EmulatorsView({ emulators, settings, busyId, onInstallEmulator, onRefresh, onNotify }) {
   const { t } = useI18n();
   const [androidStatus, setAndroidStatus] = useState(null);
   const [selectedAvd, setSelectedAvd] = useState('');
   const [containerBusy, setContainerBusy] = useState(false);
+  const [inputModeBusy, setInputModeBusy] = useState(false);
+  const inputMode = settings?.emulatorInputMode || 'keyboard';
+
+  const handleSetInputMode = async (mode) => {
+    if (mode === inputMode || inputModeBusy) return;
+    setInputModeBusy(true);
+    try {
+      const count = await invokeCmd('set_emulator_input_mode', { mode });
+      await onRefresh();
+      const label = mode === 'keyboard' ? 'Teclado nativo' : 'Joystick / Mando (XInput/SDL)';
+      onNotify?.(`Controles cambiados a ${label} (${count} emuladores configurados).`, 'success');
+    } catch (err) {
+      onNotify?.(err?.message || String(err), 'error');
+    } finally {
+      setInputModeBusy(false);
+    }
+  };
 
   const refreshContainer = async () => {
     try {
@@ -95,6 +113,91 @@ export default function EmulatorsView({ emulators, busyId, onInstallEmulator, on
         <button className="btn btn-primary" onClick={handleImportBios}>
           <FileKey2 size={15} /> {t('importBios')}
         </button>
+      </div>
+
+      {/* ── Unified Emulator Input Profile Card (Keyboard vs Gamepad) ── */}
+      <div
+        className="card"
+        style={{
+          padding: 18,
+          marginBottom: 16,
+          borderColor: inputMode === 'keyboard' ? 'rgba(124, 58, 237, 0.45)' : 'rgba(16, 185, 129, 0.45)',
+          background: 'var(--panel)',
+        }}
+      >
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+            <div
+              style={{
+                width: 40,
+                height: 40,
+                borderRadius: 12,
+                background: inputMode === 'keyboard' ? 'var(--accent-grad)' : 'linear-gradient(135deg, #10b981, #059669)',
+                display: 'grid',
+                placeItems: 'center',
+                color: '#fff',
+              }}
+            >
+              {inputMode === 'keyboard' ? <Keyboard size={20} /> : <Gamepad2 size={20} />}
+            </div>
+            <div>
+              <div style={{ fontWeight: 700, fontSize: 15 }}>Controles de Emuladores</div>
+              <div style={{ fontSize: 12.5, color: 'var(--muted)' }}>
+                Se aplica automáticamente a Dolphin, RetroArch, PCSX2, PPSSPP, DuckStation y melonDS.
+              </div>
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button
+              type="button"
+              className={`btn ${inputMode === 'keyboard' ? 'btn-primary' : ''}`}
+              disabled={inputModeBusy}
+              onClick={() => handleSetInputMode('keyboard')}
+            >
+              <Keyboard size={14} /> Teclado nativo
+            </button>
+            <button
+              type="button"
+              className={`btn ${inputMode === 'gamepad' ? 'btn-primary' : ''}`}
+              disabled={inputModeBusy}
+              onClick={() => handleSetInputMode('gamepad')}
+            >
+              <Gamepad2 size={14} /> Joystick / Mando
+            </button>
+          </div>
+        </div>
+
+        <div
+          style={{
+            marginTop: 12,
+            padding: '10px 12px',
+            borderRadius: 10,
+            background: 'rgba(255,255,255,0.03)',
+            border: '1px solid var(--border)',
+            fontSize: 12,
+            color: 'var(--muted)',
+            display: 'flex',
+            flexWrap: 'wrap',
+            gap: '8px 16px',
+          }}
+        >
+          {inputMode === 'keyboard' ? (
+            <>
+              <span><strong style={{ color: 'var(--text)' }}>WASD</strong> Mover / Stick</span>
+              <span><strong style={{ color: 'var(--text)' }}>Flechas</strong> C-Stick / D-Pad</span>
+              <span><strong style={{ color: 'var(--text)' }}>J / K / U / I</strong> A / B / X / Y</span>
+              <span><strong style={{ color: 'var(--text)' }}>Q / E</strong> L / R</span>
+              <span><strong style={{ color: 'var(--text)' }}>1 / 3</strong> Z / L2 / R2</span>
+              <span><strong style={{ color: 'var(--text)' }}>Enter / Backspace</strong> Start / Select</span>
+              <span><strong style={{ color: 'var(--text)' }}>Ratón</strong> Puntero Wii / DS</span>
+            </>
+          ) : (
+            <span>
+              <strong style={{ color: 'var(--text)' }}>Modo Joystick activo:</strong> XInput / SDL Plug &amp; Play para mandos Xbox, PS4/PS5 y genéricos USB/Bluetooth.
+            </span>
+          )}
+        </div>
       </div>
 
       {/* ── Hextapp Android Container Card ── */}

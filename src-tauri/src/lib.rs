@@ -1,5 +1,7 @@
 mod android_container;
 mod detector;
+mod discord_rpc;
+mod emulator_input;
 mod emulators;
 pub mod manifest_verifier;
 pub mod models;
@@ -10,8 +12,8 @@ mod win_embed;
 use directories::UserDirs;
 use futures_util::StreamExt;
 use models::{
-    CompatSettings, DownloadProgress, EmulatorStatus, ExeReputationReport, ExecutableCandidate,
-    IsolationPolicy, LauncherSettings, LibraryItem, SandboxCapabilities,
+    CompatSettings, DownloadProgress, EmulatorInputMode, EmulatorStatus, ExeReputationReport,
+    ExecutableCandidate, IsolationPolicy, LauncherSettings, LibraryItem, SandboxCapabilities,
 };
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -28,7 +30,9 @@ struct AppState {
     library: Mutex<Vec<LibraryItem>>,
     settings: Mutex<LauncherSettings>,
     cancellations: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    pauses: Mutex<HashMap<String, Arc<AtomicBool>>>,
     auth_token: Mutex<Option<String>>,
+    discord: discord_rpc::DiscordRpcHandle,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -44,6 +48,7 @@ fn default_settings() -> LauncherSettings {
         games_dir: base.join("HextappGames").to_string_lossy().to_string(),
         emulators_dir: base.join("HextappEmulators").to_string_lossy().to_string(),
         delete_archive_after_extract: true,
+        emulator_input_mode: EmulatorInputMode::Keyboard,
     }
 }
 
@@ -224,14 +229,212 @@ fn get_settings(state: State<'_, AppState>) -> LauncherSettings {
 
 #[tauri::command]
 fn save_settings(state: State<'_, AppState>, settings: LauncherSettings) -> Result<(), String> {
+    let emu_dir = PathBuf::from(&settings.emulators_dir);
+    let mode = settings.emulator_input_mode;
     save_json(&state.data_dir.join("settings.json"), &settings)?;
     *state.settings.lock().unwrap() = settings;
+    let _ = emulators::apply_input_profile_to_all_installed(&emu_dir, mode);
     Ok(())
 }
 
 #[tauri::command]
+fn set_emulator_input_mode(
+    state: State<'_, AppState>,
+    mode: EmulatorInputMode,
+) -> Result<usize, String> {
+    let emu_dir = {
+        let mut settings = state.settings.lock().unwrap();
+        settings.emulator_input_mode = mode;
+        save_json(&state.data_dir.join("settings.json"), &*settings)?;
+        PathBuf::from(&settings.emulators_dir)
+    };
+    emulators::apply_input_profile_to_all_installed(&emu_dir, mode)
+}
+
+#[tauri::command]
 fn get_library(state: State<'_, AppState>) -> Vec<LibraryItem> {
-    state.library.lock().unwrap().clone()
+    let mut lib = state.library.lock().unwrap();
+    let mut changed = false;
+    for item in lib.iter_mut() {
+        if item.item_type != "pc" {
+            continue;
+        }
+        let install_root = Path::new(&item.install_path);
+        let points_to_crack = item
+            .executable_path
+            .as_deref()
+            .map(|p| detector::is_inside_crack_dir(Path::new(p)))
+            .unwrap_or(false);
+        let points_to_unmarked_installer = !item.is_installer
+            && item
+                .executable_path
+                .as_deref()
+                .map(|p| {
+                    let ep = Path::new(p);
+                    ep.exists()
+                        && detector::detect_installer_kind(ep) != detector::InstallerKind::Generic
+                })
+                .unwrap_or(false);
+        let needs_iso_heal = !item.is_installer
+            && item
+                .executable_path
+                .as_deref()
+                .map(|p| Path::new(p).starts_with(install_root))
+                .unwrap_or(true)
+            && detector::is_uninstalled_iso_root(install_root);
+        if points_to_unmarked_installer {
+            // Installer disguised as a normal game name (e.g. `Zuma Deluxe.exe` Inno Setup).
+            // Check if it was already installed into `<install_root>\installed`, `C:\Games\<Title>`,
+            // or `C:\Games\<exe_stem>`; otherwise mark it as an installer so clicking it installs cleanly.
+            let mut search_dirs = vec![
+                pc_sandbox::installer_output_dir(install_root),
+                pc_sandbox::default_installer_target_dir(&item.title),
+            ];
+            if let Some(stem) = item
+                .executable_path
+                .as_deref()
+                .and_then(|p| Path::new(p).file_stem())
+                .and_then(|s| s.to_str())
+            {
+                search_dirs.push(pc_sandbox::default_installer_target_dir(stem));
+            }
+            let mut found_installed = None;
+            for dir in search_dirs {
+                if !dir.exists() {
+                    continue;
+                }
+                if let Some(best) = detector::scan_pc_executables(&dir)
+                    .into_iter()
+                    .find(|c| !c.is_installer)
+                {
+                    found_installed = Some(best);
+                    break;
+                }
+            }
+            if let Some(best) = found_installed {
+                item.executable_path = Some(best.path);
+                item.is_installer = false;
+                item.isolation.verified_sha256 = None;
+                changed = true;
+            } else {
+                item.is_installer = true;
+                changed = true;
+            }
+        } else if points_to_crack || needs_iso_heal {
+            let cands = detector::scan_pc_executables(install_root);
+            if let Some(best) = cands.into_iter().next() {
+                item.executable_path = Some(best.path);
+                item.is_installer = best.is_installer;
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        let _ = save_json(&state.data_dir.join("library.json"), &*lib);
+    }
+    lib.clone()
+}
+
+fn is_dir_writable(dir: &Path) -> bool {
+    let probe = dir.join(".hextapp_write_probe");
+    if File::create(&probe).is_ok() {
+        let _ = fs::remove_file(&probe);
+        true
+    } else {
+        false
+    }
+}
+
+fn find_newly_installed_game(
+    install_root: &Path,
+    title: &str,
+    started_at: std::time::SystemTime,
+) -> Option<ExecutableCandidate> {
+    let installed_sub = pc_sandbox::installer_output_dir(install_root);
+    let default_games = pc_sandbox::default_installer_target_dir(title);
+    for search_dir in [&installed_sub, &default_games] {
+        if !search_dir.exists() {
+            continue;
+        }
+        let cands = detector::scan_pc_executables(search_dir);
+        if let Some(best) = cands.into_iter().find(|c| !c.is_installer) {
+            return Some(best);
+        }
+    }
+
+    // Scan common Windows installer destinations (depth 1 and 2, e.g.
+    // `C:\Program Files (x86)\Rockstar Games\GTA San Andreas`) for directories
+    // created or modified during the setup wizard.
+    let cutoff = started_at
+        .checked_sub(std::time::Duration::from_secs(15))
+        .unwrap_or(started_at);
+    let title_tokens: Vec<String> = title
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| tok.len() >= 3)
+        .map(|s| s.to_string())
+        .collect();
+
+    let mut recent_dirs: Vec<(usize, PathBuf)> = Vec::new();
+    let base_roots = [
+        PathBuf::from("C:\\Program Files (x86)"),
+        PathBuf::from("C:\\Program Files"),
+        PathBuf::from("C:\\Games"),
+    ];
+    for root in base_roots {
+        let Ok(rd1) = fs::read_dir(&root) else {
+            continue;
+        };
+        for e1 in rd1.flatten() {
+            let p1 = e1.path();
+            if !p1.is_dir() {
+                continue;
+            }
+            let mut check_dirs = vec![p1.clone()];
+            if let Ok(rd2) = fs::read_dir(&p1) {
+                for e2 in rd2.flatten() {
+                    let p2 = e2.path();
+                    if p2.is_dir() {
+                        check_dirs.push(p2);
+                    }
+                }
+            }
+            for d in check_dirs {
+                let is_recent = fs::metadata(&d)
+                    .ok()
+                    .and_then(|m| m.modified().ok().or_else(|| m.created().ok()))
+                    .map(|t| t >= cutoff)
+                    .unwrap_or(false);
+                if !is_recent {
+                    continue;
+                }
+                let lower_path = d.to_string_lossy().to_ascii_lowercase();
+                let score = title_tokens
+                    .iter()
+                    .filter(|tok| lower_path.contains(tok.as_str()))
+                    .count();
+                recent_dirs.push((score, d));
+            }
+        }
+    }
+    recent_dirs.sort_by(|a, b| b.0.cmp(&a.0));
+
+    for (_, dir) in recent_dirs {
+        let cands = detector::scan_pc_executables(&dir);
+        if let Some(best) = cands.into_iter().find(|c| !c.is_installer) {
+            return Some(best);
+        }
+    }
+
+    // Fallback: check install_root itself only if it is NOT an uninstalled DVD/ISO root
+    // (otherwise a cancelled/failed setup would wrongly pick DVD helper binaries).
+    if install_root.exists() && !detector::is_uninstalled_iso_root(install_root) {
+        let cands = detector::scan_pc_executables(install_root);
+        if let Some(best) = cands.into_iter().find(|c| !c.is_installer) {
+            return Some(best);
+        }
+    }
+    None
 }
 
 #[tauri::command]
@@ -367,12 +570,25 @@ async fn extract_isos_in_item(
     let iso_path = detector::find_rom_file(&install_path, &[".iso".to_string()])
         .ok_or_else(|| "No se encontró ningún archivo .iso en la carpeta del juego.".to_string())?;
 
-    tokio::task::spawn_blocking(move || {
+    let cands = tokio::task::spawn_blocking(move || {
         nexus_extractor::extract_archive(&iso_path, &install_path)?;
         Ok::<Vec<ExecutableCandidate>, String>(detector::scan_pc_executables(&install_path))
     })
     .await
-    .map_err(|e| format!("ISO extract task error: {e}"))?
+    .map_err(|e| format!("ISO extract task error: {e}"))??;
+
+    // Auto-select the best detected executable (e.g. setup.exe) in library.json so the
+    // card immediately switches from "needs_exe_selection" to "Ejecutar Setup" / "Jugar".
+    if let Some(best) = cands.first() {
+        let mut lib = state.library.lock().unwrap();
+        if let Some(item) = lib.iter_mut().find(|i| i.id == item_id) {
+            item.executable_path = Some(best.path.clone());
+            item.is_installer = best.is_installer;
+            item.status = "installed".to_string();
+            let _ = save_json(&state.data_dir.join("library.json"), &*lib);
+        }
+    }
+    Ok(cands)
 }
 
 #[tauri::command]
@@ -573,11 +789,17 @@ async fn launch_game(
             .map(PathBuf::from)
             .ok_or_else(|| "No .apk file found in extracted folder".to_string())?;
         android_container::install_and_launch_apk(&state.data_dir, &emu_dir, &apk).await?;
+        state
+            .discord
+            .set_playing(&item.title, "Android · Contenedor", item.cover_url.as_deref());
         return Ok(None);
     }
 
     if item.item_type == "retro" {
-        let emu_dir = PathBuf::from(&state.settings.lock().unwrap().emulators_dir);
+        let (emu_dir, input_mode) = {
+            let s = state.settings.lock().unwrap();
+            (PathBuf::from(&s.emulators_dir), s.emulator_input_mode)
+        };
         let console = item
             .console_slug
             .as_deref()
@@ -587,7 +809,12 @@ async fn launch_game(
             .as_deref()
             .map(PathBuf::from)
             .ok_or_else(|| "ROM file not detected in install folder".to_string())?;
-        emulators::launch_retro_rom(&emu_dir, console, &rom_path).await?;
+        emulators::launch_retro_rom(&emu_dir, console, &rom_path, input_mode).await?;
+        state.discord.set_playing(
+            &item.title,
+            &format!("Retro · {}", console.to_uppercase()),
+            item.cover_url.as_deref(),
+        );
         return Ok(None);
     }
 
@@ -645,8 +872,25 @@ async fn launch_game(
     let item_title_cb = item.title.clone();
     let install_root_cb = PathBuf::from(&item.install_path);
     let was_installer = item.is_installer;
+    let install_started_at = std::time::SystemTime::now();
     let app_cb = app.clone();
     let on_exit = Arc::new(move |code: u32, elapsed_ms: u64| {
+        app_cb.state::<AppState>().discord.set_idle();
+        if !was_installer && elapsed_ms >= 2000 {
+            let secs = elapsed_ms / 1000;
+            let now_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let app_state = app_cb.state::<AppState>();
+            let mut lib = app_state.library.lock().unwrap();
+            if let Some(entry) = lib.iter_mut().find(|i| i.id == item_id_cb) {
+                entry.playtime_seconds = entry.playtime_seconds.saturating_add(secs);
+                entry.last_played_at = Some(now_unix);
+                let _ = save_json(&app_state.data_dir.join("library.json"), &*lib);
+            }
+            let _ = app_cb.emit("library-updated", serde_json::json!({ "itemId": item_id_cb }));
+        }
         let removed = pc_sandbox::audit_and_clean_persistence(&autorun_before);
         if !removed.is_empty() {
             let _ = app_cb.emit(
@@ -662,32 +906,50 @@ async fn launch_game(
             );
         }
 
-        // Post-install automation: if we just ran a setup wizard, scan `<install_path>\installed`
-        // (and `C:\Games\<Title>` as fallback), apply any Crack/CODEX/RUNE folder, and switch the
-        // library item automatically to the real game `.exe` so the user can click Play immediately.
+        // Post-install automation: if we just ran a setup wizard, locate the newly installed
+        // game (in `<install_path>\installed`, `C:\Games`, or `C:\Program Files (x86)`),
+        // relocate it into `<install_path>\installed` if the wizard wrote to a protected
+        // folder, apply any Crack/CODEX/RUNE/HOODLUM folder, and switch the library item
+        // automatically to the real game `.exe` so the user can click Play immediately.
         if was_installer {
-            let installed_sub = pc_sandbox::installer_output_dir(&install_root_cb);
-            let default_games = pc_sandbox::default_installer_target_dir(&item_title_cb);
-            let mut found_exe: Option<models::ExecutableCandidate> = None;
-            for search_dir in [&installed_sub, &default_games, &install_root_cb] {
-                if !search_dir.exists() {
-                    continue;
+            if let Some(best) =
+                find_newly_installed_game(&install_root_cb, &item_title_cb, install_started_at)
+            {
+                let mut final_exe_path = best.path.clone();
+                let mut crack_copied = 0usize;
+
+                if let Some(game_dir) = Path::new(&best.path).parent() {
+                    let inside_install_root = game_dir.starts_with(&install_root_cb);
+                    if !inside_install_root && !is_dir_writable(game_dir) {
+                        let folder_name = game_dir
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "game".to_string());
+                        let local_dest = pc_sandbox::installer_output_dir(&install_root_cb)
+                            .join(&folder_name);
+                        let copied_game = detector::copy_dir_recursive(game_dir, &local_dest);
+                        if copied_game > 0 {
+                            crack_copied =
+                                detector::apply_crack_folder_if_present(&install_root_cb, &local_dest);
+                            if let Some(fname) = Path::new(&best.path).file_name() {
+                                let candidate_local = local_dest.join(fname);
+                                if candidate_local.exists() {
+                                    final_exe_path =
+                                        candidate_local.to_string_lossy().to_string();
+                                }
+                            }
+                        }
+                    } else {
+                        crack_copied =
+                            detector::apply_crack_folder_if_present(&install_root_cb, game_dir);
+                    }
                 }
-                let cands = detector::scan_pc_executables(search_dir);
-                if let Some(best) = cands.into_iter().find(|c| !c.is_installer) {
-                    found_exe = Some(best);
-                    break;
-                }
-            }
-            if let Some(best) = found_exe {
-                let crack_copied = Path::new(&best.path)
-                    .parent()
-                    .map(|gdir| detector::apply_crack_folder_if_present(&install_root_cb, gdir))
-                    .unwrap_or(0);
+
                 let app_state = app_cb.state::<AppState>();
                 let mut lib = app_state.library.lock().unwrap();
                 if let Some(entry) = lib.iter_mut().find(|i| i.id == item_id_cb) {
-                    entry.executable_path = Some(best.path.clone());
+                    entry.executable_path = Some(final_exe_path.clone());
                     entry.is_installer = false;
                     entry.status = "installed".to_string();
                     entry.isolation.verified_sha256 = None;
@@ -698,7 +960,7 @@ async fn launch_game(
                     serde_json::json!({
                         "itemId": item_id_cb.clone(),
                         "title": item_title_cb.clone(),
-                        "executablePath": best.path,
+                        "executablePath": final_exe_path,
                         "crackFilesCopied": crack_copied,
                     }),
                 );
@@ -727,7 +989,135 @@ async fn launch_game(
         on_exit: Some(on_exit),
     };
     let result = pc_sandbox::launch_with_policy(&ctx)?;
+    if was_installer {
+        state.discord.set_playing(
+            &format!("Instalando {}", item.title),
+            "Hextapp Setup",
+            item.cover_url.as_deref(),
+        );
+    } else {
+        let state_label = if item.isolation.mode == models::GameMode::Multi {
+            "PC · Online · Sandbox"
+        } else {
+            "PC · Sandbox"
+        };
+        state
+            .discord
+            .set_playing(&item.title, state_label, item.cover_url.as_deref());
+    }
     Ok(Some(result))
+}
+
+#[tauri::command]
+fn open_install_folder(state: State<'_, AppState>, item_id: String) -> Result<(), String> {
+    let dir = {
+        let lib = state.library.lock().unwrap();
+        let item = lib
+            .iter()
+            .find(|i| i.id == item_id)
+            .ok_or_else(|| "Juego no encontrado en la biblioteca".to_string())?;
+        let candidate = item
+            .executable_path
+            .as_deref()
+            .and_then(|p| Path::new(p).parent().map(|d| d.to_path_buf()))
+            .filter(|d| d.exists())
+            .unwrap_or_else(|| PathBuf::from(&item.install_path));
+        candidate
+    };
+    if !dir.exists() {
+        return Err(format!("La carpeta no existe: {}", dir.display()));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("explorer")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("No se pudo abrir el Explorador: {e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn toggle_favorite_item(state: State<'_, AppState>, item_id: String) -> Result<bool, String> {
+    let mut lib = state.library.lock().unwrap();
+    let item = lib
+        .iter_mut()
+        .find(|i| i.id == item_id)
+        .ok_or_else(|| "Juego no encontrado en la biblioteca".to_string())?;
+    item.is_favorite = !item.is_favorite;
+    let now_fav = item.is_favorite;
+    save_json(&state.data_dir.join("library.json"), &*lib)?;
+    Ok(now_fav)
+}
+
+#[tauri::command]
+fn create_desktop_shortcut(state: State<'_, AppState>, item_id: String) -> Result<String, String> {
+    let (title, target_path, work_dir) = {
+        let lib = state.library.lock().unwrap();
+        let item = lib
+            .iter()
+            .find(|i| i.id == item_id)
+            .ok_or_else(|| "Juego no encontrado en la biblioteca".to_string())?;
+        let exe = item
+            .executable_path
+            .as_deref()
+            .ok_or_else(|| "Este juego no tiene un ejecutable asignado todavía.".to_string())?;
+        let ep = PathBuf::from(exe);
+        if !ep.exists() {
+            return Err(format!("El ejecutable no existe: {exe}"));
+        }
+        let wd = ep
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from(&item.install_path));
+        (item.title.clone(), ep, wd)
+    };
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let desktop = UserDirs::new()
+            .and_then(|u| u.desktop_dir().map(|d| d.to_path_buf()))
+            .ok_or_else(|| "No se pudo localizar la carpeta Escritorio.".to_string())?;
+        let safe_name: String = title
+            .chars()
+            .map(|c| match c {
+                '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+                _ => c,
+            })
+            .collect::<String>()
+            .trim()
+            .to_string();
+        let lnk_path = desktop.join(format!("{safe_name}.lnk"));
+        let esc = |s: &str| s.replace('\'', "''");
+        let ps = format!(
+            "$ws = New-Object -ComObject WScript.Shell; \
+             $s = $ws.CreateShortcut('{}'); \
+             $s.TargetPath = '{}'; \
+             $s.WorkingDirectory = '{}'; \
+             $s.IconLocation = '{},0'; \
+             $s.Save()",
+            esc(&lnk_path.to_string_lossy()),
+            esc(&target_path.to_string_lossy()),
+            esc(&work_dir.to_string_lossy()),
+            esc(&target_path.to_string_lossy()),
+        );
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
+            .creation_flags(0x0800_0000)
+            .output()
+            .map_err(|e| format!("Error creando acceso directo: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "No se pudo crear el acceso directo: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        return Ok(lnk_path.to_string_lossy().to_string());
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    Err("Accesos directos del Escritorio solo disponibles en Windows.".to_string())
 }
 
 #[tauri::command]
@@ -889,6 +1279,25 @@ fn cancel_download(state: State<'_, AppState>, task_id: String) -> Result<(), St
     if let Some(flag) = state.cancellations.lock().unwrap().get(&task_id) {
         flag.store(true, Ordering::SeqCst);
     }
+    if let Some(pflag) = state.pauses.lock().unwrap().get(&task_id) {
+        pflag.store(false, Ordering::SeqCst);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn pause_download(state: State<'_, AppState>, task_id: String) -> Result<(), String> {
+    if let Some(pflag) = state.pauses.lock().unwrap().get(&task_id) {
+        pflag.store(true, Ordering::SeqCst);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn resume_download(state: State<'_, AppState>, task_id: String) -> Result<(), String> {
+    if let Some(pflag) = state.pauses.lock().unwrap().get(&task_id) {
+        pflag.store(false, Ordering::SeqCst);
+    }
     Ok(())
 }
 
@@ -904,13 +1313,31 @@ async fn download_and_install_item(
     item_type: String,
     console_slug: Option<String>,
 ) -> Result<LibraryItem, String> {
+    if cfg!(target_os = "windows")
+        && (item_type == "macos"
+            || item_type == "ios"
+            || slug.to_ascii_lowercase().contains("-macos")
+            || slug.to_ascii_lowercase().contains("-ios"))
+    {
+        return Err(
+            "Este título es una versión para macOS/iOS (.dmg/.ipa) y no se puede ejecutar en Windows. Busca la versión de Windows/PC en el catálogo."
+                .to_string(),
+        );
+    }
+
     let task_id = Uuid::new_v4().to_string();
     let cancel_flag = Arc::new(AtomicBool::new(false));
+    let pause_flag = Arc::new(AtomicBool::new(false));
     state
         .cancellations
         .lock()
         .unwrap()
         .insert(task_id.clone(), Arc::clone(&cancel_flag));
+    state
+        .pauses
+        .lock()
+        .unwrap()
+        .insert(task_id.clone(), Arc::clone(&pause_flag));
 
     let settings = state.settings.lock().unwrap().clone();
     let games_root = PathBuf::from(&settings.games_dir);
@@ -965,6 +1392,7 @@ async fn download_and_install_item(
             &app,
             &task_id,
             &id,
+            &title,
             &slug,
             &download_url,
             &downloads_dir,
@@ -979,9 +1407,11 @@ async fn download_and_install_item(
             &app,
             &task_id,
             &id,
+            &title,
             &effective_url,
             &archive_path,
             Arc::clone(&cancel_flag),
+            Arc::clone(&pause_flag),
         )
         .await
         {
@@ -990,6 +1420,7 @@ async fn download_and_install_item(
                 &app,
                 &task_id,
                 &id,
+                &title,
                 &slug,
                 &download_url,
                 &downloads_dir,
@@ -1016,6 +1447,7 @@ async fn download_and_install_item(
             });
         }
         state.cancellations.lock().unwrap().remove(&task_id);
+        state.pauses.lock().unwrap().remove(&task_id);
         let stage = if cancel_flag.load(Ordering::SeqCst) {
             "cancelled"
         } else {
@@ -1026,10 +1458,13 @@ async fn download_and_install_item(
             DownloadProgress {
                 task_id: task_id.clone(),
                 item_id: id.clone(),
+                title: title.clone(),
                 stage: stage.into(),
                 progress: 0.0,
                 downloaded_bytes: 0,
                 total_bytes: 0,
+                speed_mbps: None,
+                can_pause: false,
                 message: err.clone(),
             },
         );
@@ -1047,11 +1482,14 @@ async fn download_and_install_item(
         DownloadProgress {
             task_id: task_id.clone(),
             item_id: id.clone(),
+            title: title.clone(),
             stage: "extracting".into(),
             progress: 0.0,
             downloaded_bytes: 0,
             total_bytes: expected_bytes,
-            message: format!("Extracting {actual_name} with NexusCompress..."),
+            speed_mbps: None,
+            can_pause: false,
+            message: format!("Extrayendo {actual_name} con NexusCompress..."),
         },
     );
 
@@ -1078,19 +1516,22 @@ async fn download_and_install_item(
                 let mb_done = current_bytes as f64 / (1024.0 * 1024.0);
                 let mb_total = expected_bytes as f64 / (1024.0 * 1024.0);
                 let msg = if expected_bytes > 0 {
-                    format!("Extracting {actual_name}: {pct:.1}% ({mb_done:.1} / {mb_total:.1} MB)")
+                    format!("Extrayendo {actual_name}: {pct:.1}% ({mb_done:.1} / {mb_total:.1} MB)")
                 } else {
-                    format!("Extracting {actual_name}: {mb_done:.1} MB")
+                    format!("Extrayendo {actual_name}: {mb_done:.1} MB")
                 };
                 emit_progress(
                     &app,
                     DownloadProgress {
                         task_id: task_id.clone(),
                         item_id: id.clone(),
+                        title: title.clone(),
                         stage: "extracting".into(),
                         progress: pct,
                         downloaded_bytes: current_bytes,
                         total_bytes: expected_bytes,
+                        speed_mbps: None,
+                        can_pause: false,
                         message: msg,
                     },
                 );
@@ -1099,6 +1540,8 @@ async fn download_and_install_item(
     };
 
     if let Err(err) = extract_res {
+        state.cancellations.lock().unwrap().remove(&task_id);
+        state.pauses.lock().unwrap().remove(&task_id);
         let is_eof = err.to_ascii_lowercase().contains("premature eof")
             || err.to_ascii_lowercase().contains("unexpected eof");
         if is_eof {
@@ -1114,10 +1557,13 @@ async fn download_and_install_item(
             DownloadProgress {
                 task_id: task_id.clone(),
                 item_id: id.clone(),
+                title: title.clone(),
                 stage: "error".into(),
                 progress: 0.0,
                 downloaded_bytes: 0,
                 total_bytes: 0,
+                speed_mbps: None,
+                can_pause: false,
                 message: msg.clone(),
             },
         );
@@ -1194,7 +1640,7 @@ async fn download_and_install_item(
     let item = LibraryItem {
         id: id.clone(),
         slug,
-        title,
+        title: title.clone(),
         cover_url,
         item_type,
         console_slug,
@@ -1205,6 +1651,9 @@ async fn download_and_install_item(
         installed_at: format!("{:?}", std::time::SystemTime::now()),
         isolation: IsolationPolicy::default(),
         compat: CompatSettings::default(),
+        playtime_seconds: 0,
+        last_played_at: None,
+        is_favorite: false,
     };
 
     {
@@ -1229,16 +1678,20 @@ async fn download_and_install_item(
     }
 
     state.cancellations.lock().unwrap().remove(&task_id);
+    state.pauses.lock().unwrap().remove(&task_id);
     emit_progress(
         &app,
         DownloadProgress {
             task_id,
             item_id: id,
+            title,
             stage: "done".into(),
             progress: 100.0,
             downloaded_bytes: 0,
             total_bytes: 0,
-            message: "Ready to play!".into(),
+            speed_mbps: None,
+            can_pause: false,
+            message: "¡Listo para jugar!".into(),
         },
     );
 
@@ -1270,18 +1723,32 @@ async fn install_emulator(
     let task_id = Uuid::new_v4().to_string();
 
     let dummy_cancel = Arc::new(AtomicBool::new(false));
-    download_file(&app, &task_id, &emulator_id, &target.download_url, &archive_path, dummy_cancel).await?;
+    let dummy_pause = Arc::new(AtomicBool::new(false));
+    download_file(
+        &app,
+        &task_id,
+        &emulator_id,
+        &emu.name,
+        &target.download_url,
+        &archive_path,
+        dummy_cancel,
+        dummy_pause,
+    )
+    .await?;
 
     emit_progress(
         &app,
         DownloadProgress {
             task_id: task_id.clone(),
             item_id: emulator_id.clone(),
+            title: emu.name.clone(),
             stage: "extracting".into(),
             progress: 100.0,
             downloaded_bytes: 0,
             total_bytes: 0,
-            message: format!("Installing {}...", emu.name),
+            speed_mbps: None,
+            can_pause: false,
+            message: format!("Instalando {}...", emu.name),
         },
     );
 
@@ -1300,11 +1767,14 @@ async fn install_emulator(
         DownloadProgress {
             task_id,
             item_id: emulator_id,
+            title: emu.name.clone(),
             stage: "done".into(),
             progress: 100.0,
             downloaded_bytes: 0,
             total_bytes: 0,
-            message: format!("{} installed", emu.name),
+            speed_mbps: None,
+            can_pause: false,
+            message: format!("{} instalado correctamente.", emu.name),
         },
     );
 
@@ -1346,6 +1816,7 @@ async fn download_via_webview(
     app: &AppHandle,
     task_id: &str,
     item_id: &str,
+    title: &str,
     slug: &str,
     url: &str,
     downloads_dir: &Path,
@@ -1363,11 +1834,14 @@ async fn download_via_webview(
         DownloadProgress {
             task_id: task_id.to_string(),
             item_id: item_id.to_string(),
+            title: title.to_string(),
             stage: "downloading".into(),
             progress: 0.0,
             downloaded_bytes: 0,
             total_bytes: 0,
-            message: "Opening download page — click Download in the popup window...".into(),
+            speed_mbps: None,
+            can_pause: false,
+            message: "Abriendo ventana de descarga — haz clic en Download (se ocultará sola al empezar)...".into(),
         },
     );
 
@@ -1380,6 +1854,8 @@ async fn download_via_webview(
     let requested_path_close = Arc::clone(&requested_path);
     let dl_started = Arc::new(AtomicBool::new(false));
     let dl_started_poll = Arc::clone(&dl_started);
+    let dl_started_close = Arc::clone(&dl_started);
+    let cancel_flag_close = Arc::clone(&cancel_flag);
 
     let dest_dir = downloads_dir.join(slug);
     let _ = fs::create_dir_all(&dest_dir);
@@ -1388,10 +1864,11 @@ async fn download_via_webview(
     let app_clone = app.clone();
     let task_clone = task_id.to_string();
     let item_clone = item_id.to_string();
+    let title_clone = title.to_string();
     let win_label = format!("ext-dl-{}", Uuid::new_v4().simple());
 
     let window = WebviewWindowBuilder::new(app, &win_label, WebviewUrl::External(parsed))
-        .title("Hextapp — Descarga Externa (Gofile / Mirror)")
+        .title(&format!("Hextapp — Descargar {title}"))
         .inner_size(1040.0, 720.0)
         .center()
         .on_download(move |webview, event| match event {
@@ -1404,16 +1881,22 @@ async fn download_via_webview(
                 *destination = final_dest.clone();
                 *requested_path.lock().unwrap() = Some(final_dest);
                 dl_started.store(true, Ordering::SeqCst);
+                // Auto-hide the external mirror popup as soon as the download starts so the
+                // user never accidentally kills it by closing the popup window.
+                let _ = webview.window().hide();
                 emit_progress(
                     &app_clone,
                     DownloadProgress {
                         task_id: task_clone.clone(),
                         item_id: item_clone.clone(),
+                        title: title_clone.clone(),
                         stage: "downloading".into(),
-                        progress: 10.0,
+                        progress: 0.0,
                         downloaded_bytes: 0,
                         total_bytes: 0,
-                        message: "Downloading from Gofile / Mirror...".into(),
+                        speed_mbps: None,
+                        can_pause: false,
+                        message: "Descarga iniciada en segundo plano...".into(),
                     },
                 );
                 true
@@ -1432,10 +1915,10 @@ async fn download_via_webview(
                             let _ = sender.send(Err("External download path missing".into()));
                         }
                     } else {
-                        let _ = sender.send(Err("External download failed or was cancelled".into()));
+                        let _ = sender.send(Err("La descarga externa falló o fue cancelada.".into()));
                     }
                 }
-                let _ = webview.close();
+                let _ = webview.window().destroy();
                 true
             }
             _ => true,
@@ -1444,8 +1927,18 @@ async fn download_via_webview(
         .map_err(|e| format!("Failed to open download window: {e}"))?;
 
     let win_for_close = window.clone();
-    window.on_window_event(move |event| {
-        if matches!(event, WindowEvent::Destroyed) {
+    let win_hide_on_close = window.clone();
+    window.on_window_event(move |event| match event {
+        WindowEvent::CloseRequested { api, .. } => {
+            // If a download already started, hide the popup instead of destroying it so
+            // WebView2 keeps downloading cleanly in the background!
+            if dl_started_close.load(Ordering::SeqCst) && !cancel_flag_close.load(Ordering::SeqCst)
+            {
+                api.prevent_close();
+                let _ = win_hide_on_close.hide();
+            }
+        }
+        WindowEvent::Destroyed => {
             if let Some(sender) = tx_close.lock().unwrap().take() {
                 let has_temp = fs::read_dir(&dest_dir_close)
                     .ok()
@@ -1466,15 +1959,17 @@ async fn download_via_webview(
                 if let Some(p) = completed {
                     let _ = sender.send(Ok(p));
                 } else {
-                    let _ = sender.send(Err("Download window closed before finishing".into()));
+                    let _ = sender.send(Err("Ventana de descarga cerrada antes de iniciar.".into()));
                 }
             }
         }
+        _ => {}
     });
 
     let mut ticker = tokio::time::interval(std::time::Duration::from_millis(300));
     let mut last_bytes = 0u64;
     let mut stable_ticks = 0u32;
+    let mut dl_clock: Option<std::time::Instant> = None;
 
     loop {
         tokio::select! {
@@ -1483,22 +1978,28 @@ async fn download_via_webview(
             }
             _ = ticker.tick() => {
                 if cancel_flag.load(Ordering::SeqCst) {
-                    let _ = win_for_close.close();
-                    return Err("Download cancelled by user".to_string());
+                    let _ = win_for_close.destroy();
+                    return Err("Descarga cancelada por el usuario.".to_string());
                 }
                 let bytes = nexus_extractor::dir_size_bytes(&dest_dir_poll);
                 if bytes > 0 {
+                    let started_at = *dl_clock.get_or_insert_with(std::time::Instant::now);
+                    let elapsed = started_at.elapsed().as_secs_f64().max(0.2);
                     let mb = bytes as f64 / (1024.0 * 1024.0);
+                    let speed_mb = mb / elapsed;
                     emit_progress(
                         app,
                         DownloadProgress {
                             task_id: task_id.to_string(),
                             item_id: item_id.to_string(),
+                            title: title.to_string(),
                             stage: "downloading".into(),
-                            progress: if stable_ticks > 0 { 95.0 } else { 50.0 },
+                            progress: 0.0,
                             downloaded_bytes: bytes,
                             total_bytes: 0,
-                            message: format!("Downloading from mirror: {mb:.1} MB"),
+                            speed_mbps: Some(speed_mb),
+                            can_pause: false,
+                            message: format!("Descargando desde mirror: {mb:.1} MB • {speed_mb:.1} MB/s"),
                         },
                     );
                 }
@@ -1520,7 +2021,7 @@ async fn download_via_webview(
                         if stable_ticks >= 50 {
                             if let Some(p) = requested_path_poll.lock().unwrap().clone() {
                                 if p.exists() && File::open(&p).is_ok() {
-                                    let _ = win_for_close.close();
+                                    let _ = win_for_close.destroy();
                                     return Ok(p);
                                 }
                             }
@@ -1539,9 +2040,11 @@ async fn download_file(
     app: &AppHandle,
     task_id: &str,
     item_id: &str,
+    title: &str,
     url: &str,
     dest: &Path,
     cancel_flag: Arc<AtomicBool>,
+    pause_flag: Arc<AtomicBool>,
 ) -> Result<(), String> {
     let client = reqwest::Client::new();
     let resp = client
@@ -1568,12 +2071,66 @@ async fn download_file(
     let mut last_emit = 0u64;
     let started = std::time::Instant::now();
 
+    emit_progress(
+        app,
+        DownloadProgress {
+            task_id: task_id.to_string(),
+            item_id: item_id.to_string(),
+            title: title.to_string(),
+            stage: "downloading".into(),
+            progress: 0.0,
+            downloaded_bytes: 0,
+            total_bytes: total,
+            speed_mbps: Some(0.0),
+            can_pause: true,
+            message: "Conectando al servidor...".into(),
+        },
+    );
+
     while let Some(chunk) = stream.next().await {
         if cancel_flag.load(Ordering::SeqCst) {
             drop(file);
             let _ = fs::remove_file(dest);
-            return Err("Download cancelled by user".to_string());
+            return Err("Descarga cancelada por el usuario.".to_string());
         }
+        if pause_flag.load(Ordering::SeqCst) {
+            let pct = if total > 0 {
+                (downloaded as f64 / total as f64) * 100.0
+            } else {
+                0.0
+            };
+            let mb_done = downloaded as f64 / (1024.0 * 1024.0);
+            let mb_total = total as f64 / (1024.0 * 1024.0);
+            let msg = if total > 0 {
+                format!("En pausa: {pct:.1}% ({mb_done:.1} / {mb_total:.1} MB)")
+            } else {
+                format!("En pausa: {mb_done:.1} MB")
+            };
+            emit_progress(
+                app,
+                DownloadProgress {
+                    task_id: task_id.to_string(),
+                    item_id: item_id.to_string(),
+                    title: title.to_string(),
+                    stage: "paused".into(),
+                    progress: pct,
+                    downloaded_bytes: downloaded,
+                    total_bytes: total,
+                    speed_mbps: Some(0.0),
+                    can_pause: true,
+                    message: msg,
+                },
+            );
+            while pause_flag.load(Ordering::SeqCst) {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    drop(file);
+                    let _ = fs::remove_file(dest);
+                    return Err("Descarga cancelada por el usuario.".to_string());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        }
+
         let bytes = chunk.map_err(|e| format!("Stream read error: {e}"))?;
         file.write_all(&bytes)
             .map_err(|e| format!("Write error: {e}"))?;
@@ -1591,32 +2148,176 @@ async fn download_file(
             let mb_total = total as f64 / (1024.0 * 1024.0);
             let speed_mb = mb_done / elapsed;
             let msg = if total > 0 {
-                format!("Downloading: {pct:.1}% ({mb_done:.1} / {mb_total:.1} MB • {speed_mb:.1} MB/s)")
+                format!("Descargando: {pct:.1}% ({mb_done:.1} / {mb_total:.1} MB • {speed_mb:.1} MB/s)")
             } else {
-                format!("Downloading: {mb_done:.1} MB ({speed_mb:.1} MB/s)")
+                format!("Descargando: {mb_done:.1} MB • {speed_mb:.1} MB/s")
             };
             emit_progress(
                 app,
                 DownloadProgress {
                     task_id: task_id.to_string(),
                     item_id: item_id.to_string(),
+                    title: title.to_string(),
                     stage: "downloading".into(),
                     progress: pct,
                     downloaded_bytes: downloaded,
-                total_bytes: total,
-                message: msg,
-            },
-        );
+                    total_bytes: total,
+                    speed_mbps: Some(speed_mb),
+                    can_pause: true,
+                    message: msg,
+                },
+            );
+        }
+    }
+    file.flush().map_err(|e| format!("Flush error: {e}"))?;
+    if total > 0 && downloaded < total {
+        let _ = fs::remove_file(dest);
+        return Err(format!(
+            "Descarga incompleta ({downloaded} de {total} bytes). El servidor cerró la conexión antes de terminar; reintenta la descarga."
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RedistItem {
+    name: String,
+    path: String,
+    kind: String,
+}
+
+fn classify_redist_exe(file_name_lower: &str, in_redist_dir: bool) -> Option<&'static str> {
+    if file_name_lower.contains("vc_redist") || file_name_lower.contains("vcredist") {
+        Some("Visual C++")
+    } else if file_name_lower == "dxsetup.exe"
+        || file_name_lower == "dxwebsetup.exe"
+        || (in_redist_dir && file_name_lower.contains("directx"))
+    {
+        Some("DirectX")
+    } else if file_name_lower == "oalinst.exe" {
+        Some("OpenAL")
+    } else if file_name_lower.starts_with("dotnetfx")
+        || file_name_lower.starts_with("ndp4")
+        || file_name_lower.contains("windowsdesktop-runtime")
+    {
+        Some(".NET")
+    } else if in_redist_dir && (file_name_lower.contains("xnafx") || file_name_lower.contains("physx")) {
+        Some("Runtime")
+    } else {
+        None
     }
 }
-file.flush().map_err(|e| format!("Flush error: {e}"))?;
-if total > 0 && downloaded < total {
-    let _ = fs::remove_file(dest);
-    return Err(format!(
-        "Descarga incompleta ({downloaded} de {total} bytes). El servidor cerró la conexión antes de terminar; reintenta la descarga."
-    ));
+
+fn walk_redist_dir(dir: &Path, depth: usize, in_redist_dir: bool, out: &mut Vec<RedistItem>) {
+    if depth > 5 || out.len() >= 20 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        let lower = name.to_ascii_lowercase();
+        if path.is_dir() {
+            let next_in_redist = in_redist_dir
+                || lower.contains("redist")
+                || lower == "directx"
+                || lower == "support"
+                || lower == "prerequisites"
+                || lower == "installers";
+            walk_redist_dir(&path, depth + 1, next_in_redist, out);
+        } else if lower.ends_with(".exe") {
+            if let Some(kind) = classify_redist_exe(&lower, in_redist_dir) {
+                out.push(RedistItem {
+                    name,
+                    path: path.to_string_lossy().to_string(),
+                    kind: kind.to_string(),
+                });
+            }
+        }
+    }
 }
-Ok(())
+
+#[tauri::command]
+fn find_game_redistributables(
+    state: State<'_, AppState>,
+    item_id: String,
+) -> Result<Vec<RedistItem>, String> {
+    let install_path = {
+        let lib = state.library.lock().unwrap();
+        lib.iter()
+            .find(|i| i.id == item_id)
+            .map(|i| i.install_path.clone())
+            .ok_or_else(|| "Juego no encontrado en la biblioteca.".to_string())?
+    };
+    let root = PathBuf::from(&install_path);
+    if !root.exists() {
+        return Ok(Vec::new());
+    }
+    let mut found = Vec::new();
+    walk_redist_dir(&root, 0, false, &mut found);
+    found.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.name.cmp(&b.name)));
+    Ok(found)
+}
+
+#[tauri::command]
+fn install_game_redistributables(
+    state: State<'_, AppState>,
+    item_id: String,
+) -> Result<String, String> {
+    let items = find_game_redistributables(state, item_id)?;
+    if items.is_empty() {
+        return Err("No se encontraron instaladores de VC++/DirectX (_CommonRedist) en la carpeta del juego.".to_string());
+    }
+    let summary_kinds: Vec<String> = {
+        let mut kinds: Vec<String> = items.iter().map(|i| i.kind.clone()).collect();
+        kinds.sort();
+        kinds.dedup();
+        kinds
+    };
+    let count = items.len();
+    std::thread::spawn(move || {
+        for item in items {
+            let lower = item.name.to_ascii_lowercase();
+            let args = if lower.contains("vc_redist") {
+                "/install /passive /norestart"
+            } else if lower.contains("vcredist") {
+                "/passive /norestart"
+            } else if lower.contains("dxsetup") {
+                "/silent"
+            } else if lower == "oalinst.exe" {
+                "/s"
+            } else if lower.starts_with("dotnetfx") || lower.starts_with("ndp4") {
+                "/q /norestart"
+            } else {
+                ""
+            };
+            #[cfg(target_os = "windows")]
+            {
+                let escaped_path = item.path.replace('\'', "''");
+                let ps_cmd = if args.is_empty() {
+                    format!("Start-Process -FilePath '{escaped_path}' -Verb RunAs -Wait")
+                } else {
+                    format!(
+                        "Start-Process -FilePath '{escaped_path}' -ArgumentList '{args}' -Verb RunAs -Wait"
+                    )
+                };
+                let _ = std::process::Command::new("powershell")
+                    .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
+                    .status();
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = (args, item);
+            }
+        }
+    });
+    Ok(format!(
+        "Instalando {count} redistribuible(s) ({})...",
+        summary_kinds.join(", ")
+    ))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1682,12 +2383,15 @@ pub fn run() {
                 pc_sandbox::cleanup_orphan_firewall_rules(&pc_ids);
             });
 
+            let discord = discord_rpc::DiscordRpcHandle::start("1578878248031625416");
             app.manage(AppState {
                 data_dir,
                 library: Mutex::new(library),
                 settings: Mutex::new(settings),
                 cancellations: Mutex::new(HashMap::new()),
+                pauses: Mutex::new(HashMap::new()),
                 auth_token: Mutex::new(session.map(|s| s.token)),
+                discord,
             });
 
             Ok(())
@@ -1702,6 +2406,7 @@ pub fn run() {
             install_app_update,
             get_settings,
             save_settings,
+            set_emulator_input_mode,
             get_library,
             get_emulators,
             get_android_container_status,
@@ -1726,8 +2431,15 @@ pub fn run() {
             export_item_saves,
             apply_item_firewall_elevated,
             launch_game,
+            open_install_folder,
+            find_game_redistributables,
+            install_game_redistributables,
+            toggle_favorite_item,
+            create_desktop_shortcut,
             download_and_install_item,
             cancel_download,
+            pause_download,
+            resume_download,
             install_emulator,
             import_bios_file,
             remove_library_item,

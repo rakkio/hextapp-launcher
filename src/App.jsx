@@ -30,6 +30,7 @@ import SettingsView from './components/SettingsView.jsx';
 import ArcadeView from './components/ArcadeView.jsx';
 import AuthModal from './components/AuthModal.jsx';
 import AdSlot from './components/AdSlot.jsx';
+import ContextMenu from './components/ContextMenu.jsx';
 import { fetchCatalog, inferItemKind, resolveItemDownloadUrl } from './lib/graphql.js';
 import { invokeCmd, listenEvent, onDeepLink } from './lib/tauriBridge.js';
 import { LANGUAGES, useI18n } from './lib/i18n.js';
@@ -55,7 +56,18 @@ export default function App() {
   const [earlyExitPrompt, setEarlyExitPrompt] = useState(null);
   const [toasts, setToasts] = useState([]);
   const [externalSelectedItem, setExternalSelectedItem] = useState(null);
+  const [contextMenu, setContextMenu] = useState(null);
   const searchInputRef = useRef(null);
+
+  const openContextMenu = useCallback((e, config) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setContextMenu({
+      x: e.clientX,
+      y: e.clientY,
+      ...config,
+    });
+  }, []);
 
   const pushToast = useCallback((message, type = 'info', duration = 4500) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -77,6 +89,55 @@ export default function App() {
       .then(({ getCurrentWindow }) => getCurrentWindow().setFullscreen(arcadeMode))
       .catch(() => {});
   }, [arcadeMode]);
+
+  useEffect(() => {
+    const onGlobalContextMenu = (e) => {
+      const tag = (e.target?.tagName || '').toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || e.target?.isContentEditable) {
+        return; // Allow native copy/paste inside text inputs
+      }
+      e.preventDefault();
+      setContextMenu({
+        x: e.clientX,
+        y: e.clientY,
+        header: 'Hextapp Launcher',
+        sub: 'Acciones rápidas',
+        items: [
+          { id: 'home', label: 'Inicio', icon: Home, onClick: () => setTab('home') },
+          { id: 'explore', label: 'Explorar catálogo', icon: Compass, onClick: () => setTab('explore') },
+          { id: 'library', label: 'Mi Biblioteca', icon: Library, onClick: () => setTab('library') },
+          { id: 'emulators', label: 'Emuladores y Controles', icon: Gamepad2, onClick: () => setTab('emulators') },
+          { id: 'downloads', label: 'Gestor de Descargas', icon: Download, onClick: () => setTab('downloads') },
+          { id: 'settings', label: 'Ajustes', icon: Settings, onClick: () => setTab('settings') },
+          { divider: true },
+          {
+            id: 'refresh',
+            label: 'Actualizar biblioteca',
+            icon: TrendingUp,
+            onClick: () => {
+              refreshState();
+              pushToast('Biblioteca actualizada.', 'info', 2200);
+            },
+          },
+          {
+            id: 'theme',
+            label: theme === 'dark' ? 'Cambiar a tema claro' : 'Cambiar a tema oscuro',
+            icon: theme === 'dark' ? Sun : Moon,
+            onClick: toggleTheme,
+          },
+          {
+            id: 'arcade',
+            label: 'Modo Arcade (Pantalla completa)',
+            icon: Maximize2,
+            shortcut: 'F11',
+            onClick: () => setArcadeMode(true),
+          },
+        ],
+      });
+    };
+    window.addEventListener('contextmenu', onGlobalContextMenu);
+    return () => window.removeEventListener('contextmenu', onGlobalContextMenu);
+  }, [theme]);
 
   useEffect(() => {
     const onKeyDown = (e) => {
@@ -142,13 +203,14 @@ export default function App() {
     let unlistenEarlyExit = () => {};
     let unlistenSecurity = () => {};
     let unlistenInstaller = () => {};
+    let unlistenLibraryUpdated = () => {};
 
     listenEvent('task-progress', (payload) => {
       setTasks((prev) => ({
         ...prev,
         [payload.taskId]: {
           ...payload,
-          title: prev[payload.taskId]?.title || itemTitles[payload.itemId] || payload.itemId,
+          title: payload.title || prev[payload.taskId]?.title || itemTitles[payload.itemId] || payload.itemId,
           updatedAt: Date.now(),
         },
       }));
@@ -180,6 +242,12 @@ export default function App() {
       unlistenInstaller = fn;
     });
 
+    listenEvent('library-updated', () => {
+      refreshState();
+    }).then((fn) => {
+      unlistenLibraryUpdated = fn;
+    });
+
     onDeepLink((urls) => {
       if (urls?.length) setTab('explore');
     }).then((fn) => {
@@ -192,6 +260,7 @@ export default function App() {
       unlistenEarlyExit();
       unlistenSecurity();
       unlistenInstaller();
+      unlistenLibraryUpdated();
     };
   }, []);
 
@@ -274,7 +343,7 @@ export default function App() {
   }
 
   const activeDownloadsCount = Object.values(tasks).filter(
-    (tk) => tk.stage === 'downloading' || tk.stage === 'extracting'
+    (tk) => tk.stage === 'downloading' || tk.stage === 'paused' || tk.stage === 'extracting'
   ).length;
 
   return (
@@ -567,11 +636,13 @@ export default function App() {
                 onRefresh={refreshState}
                 onNavigate={setTab}
                 onNotify={pushToast}
+                onOpenContextMenu={openContextMenu}
               />
             )}
             {tab === 'emulators' && (
               <EmulatorsView
                 emulators={emulators}
+                settings={settings}
                 busyId={busyId}
                 onInstallEmulator={handleInstallEmulator}
                 onRefresh={refreshState}
@@ -588,7 +659,7 @@ export default function App() {
                   setTasks((prev) => {
                     const next = {};
                     for (const [k, v] of Object.entries(prev)) {
-                      if (v.stage === 'downloading' || v.stage === 'extracting') next[k] = v;
+                      if (v.stage === 'downloading' || v.stage === 'paused' || v.stage === 'extracting') next[k] = v;
                     }
                     return next;
                   })
@@ -704,6 +775,7 @@ export default function App() {
           ))}
         </div>
       )}
+      <ContextMenu menu={contextMenu} onClose={() => setContextMenu(null)} />
     </div>
   );
 }

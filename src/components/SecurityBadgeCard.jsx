@@ -12,6 +12,8 @@ export default function SecurityBadgeCard({ item, apiBase = DEFAULT_API_BASE, on
   const [copied, setCopied] = useState(false);
 
   const slug = item?.slug || item?.id || '';
+  const installDir = item?.installDir || item?.installPath || '';
+  const gqlSec = item?.securityVerification || null;
 
   useEffect(() => {
     if (!slug) return;
@@ -32,8 +34,10 @@ export default function SecurityBadgeCard({ item, apiBase = DEFAULT_API_BASE, on
 
   const badge = secData?.security_badge;
   const integrity = secData?.integrity;
-  const sha = badge?.sha256 || integrity?.archive_sha256 || '';
-  const vtUrl = badge?.vt_permalink || (sha ? `https://www.virustotal.com/gui/file/${sha}` : '');
+  const sha = gqlSec?.sha256 || badge?.sha256 || integrity?.archive_sha256 || '';
+  const vtUrl = gqlSec?.virustotalUrl || badge?.vt_permalink || '';
+  const scannerLabel = gqlSec?.scanner || (badge ? 'clamav+yara+vt' : '');
+  const scannedFile = gqlSec?.scannedFile || '';
 
   const copyHash = () => {
     if (!sha) return;
@@ -43,7 +47,7 @@ export default function SecurityBadgeCard({ item, apiBase = DEFAULT_API_BASE, on
   };
 
   const runIntegrityVerify = async () => {
-    if (!item?.installDir || !slug) return;
+    if (!installDir || !slug) return;
     setVerifying(true);
     setVerifyRes(null);
     try {
@@ -54,7 +58,7 @@ export default function SecurityBadgeCard({ item, apiBase = DEFAULT_API_BASE, on
         return;
       }
       const report = await invokeCmd('verify_install_manifest', {
-        installDir: item.installDir,
+        installDir,
         manifest,
       });
       setVerifyRes(report);
@@ -82,7 +86,7 @@ export default function SecurityBadgeCard({ item, apiBase = DEFAULT_API_BASE, on
     }
   };
 
-  if (loading && !badge) {
+  if (loading && !badge && !gqlSec) {
     return (
       <div className="rounded-xl border border-white/10 bg-white/5 p-3 text-xs text-slate-400">
         Cargando reporte de seguridad (ClamAV · YARA · VirusTotal · Sandbox)...
@@ -90,10 +94,12 @@ export default function SecurityBadgeCard({ item, apiBase = DEFAULT_API_BASE, on
     );
   }
 
-  if (!badge && !item?.installDir) return null;
+  if (!badge && !gqlSec && !installDir) return null;
 
-  const isBlocked = badge?.status === 'BLOCKED';
-  const isCrackFp = badge?.status === 'VERIFIED_CRACK_FP';
+  const isBlocked = badge?.status === 'BLOCKED' || gqlSec?.verdict === 'BLOCKED';
+  const isCrackFp =
+    badge?.status === 'VERIFIED_CRACK_FP' ||
+    (gqlSec?.verified && Number(gqlSec?.malicious || 0) > 0 && Number(gqlSec?.realMalwareHits || 0) === 0);
 
   return (
     <div className="rounded-xl border border-white/10 bg-slate-900/70 p-3.5 text-xs space-y-2.5">
@@ -109,7 +115,9 @@ export default function SecurityBadgeCard({ item, apiBase = DEFAULT_API_BASE, on
               ? 'Bloqueado por Seguridad'
               : isCrackFp
                 ? 'Verificado Seguro (Alerta genérica Crack/PUA)'
-                : 'Verificado 100% Limpio'}
+                : gqlSec?.verified || badge
+                  ? 'Verificado (VT + ClamAV/YARA)'
+                  : 'Integridad y Protección Local'}
           </span>
         </div>
         {vtUrl && (
@@ -123,6 +131,24 @@ export default function SecurityBadgeCard({ item, apiBase = DEFAULT_API_BASE, on
           </a>
         )}
       </div>
+
+      {gqlSec?.verified && (
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-300">
+          {scannerLabel && (
+            <span className="rounded bg-emerald-500/15 text-emerald-300 px-2 py-0.5 font-medium">
+              {scannerLabel}
+            </span>
+          )}
+          {scannedFile && (
+            <span className="rounded bg-white/5 px-2 py-0.5 font-mono text-slate-300 truncate max-w-[200px]" title={scannedFile}>
+              {scannedFile}
+            </span>
+          )}
+          <span className="rounded bg-white/5 px-2 py-0.5">
+            Malware real: <strong className="text-emerald-300">{gqlSec.realMalwareHits ?? 0}</strong>
+          </span>
+        </div>
+      )}
 
       {badge?.summary && <p className="text-slate-300 leading-relaxed">{badge.summary}</p>}
 
@@ -164,7 +190,7 @@ export default function SecurityBadgeCard({ item, apiBase = DEFAULT_API_BASE, on
         </div>
       )}
 
-      {item?.installDir && (
+      {installDir && (
         <div className="flex flex-wrap items-center gap-2 pt-1">
           <button
             type="button"

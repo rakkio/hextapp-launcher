@@ -10,6 +10,7 @@ import {
   Info,
   Monitor,
   Play,
+  ShieldCheck,
   SlidersHorizontal,
   Smartphone,
   Sparkles,
@@ -26,6 +27,7 @@ import {
   resolveItemDownloadUrl,
 } from '../lib/graphql.js';
 import { useI18n } from '../lib/i18n.js';
+import SecurityBadgeCard from './SecurityBadgeCard.jsx';
 
 const CATEGORY_TILES = [
   { id: 'all', label: 'Todos', icon: Gamepad2, platform: null, categorySlug: null },
@@ -387,6 +389,7 @@ export default function CatalogView({
           </div>
 
           <aside className="detail-aside">
+            <SecurityBadgeCard item={selectedItem} onNotify={onNotify} />
             <section className="detail-panel">
               <h2 className="detail-panel-title">{t('gameInformation')}</h2>
               <dl className="game-details-metadata">
@@ -655,6 +658,28 @@ export default function CatalogView({
                           <img className="game-cover" src={item.coverImage} alt={item.name} loading="lazy" />
                         )}
                         <span className="game-tag-top">{item.platform || itemType.toUpperCase()}</span>
+                        {item.securityVerification?.verified && (
+                          <span
+                            title="Verificado por VirusTotal + Sandbox"
+                            style={{
+                              position: 'absolute',
+                              top: 8,
+                              right: 8,
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 3,
+                              padding: '2px 7px',
+                              borderRadius: 999,
+                              fontSize: 10,
+                              fontWeight: 700,
+                              background: 'rgba(16, 185, 129, 0.9)',
+                              color: '#fff',
+                              backdropFilter: 'blur(6px)',
+                            }}
+                          >
+                            <ShieldCheck size={11} /> VT
+                          </span>
+                        )}
                       </div>
                       <div className="game-card-body">
                         <h3 className="game-title" title={item.name}>
@@ -908,6 +933,21 @@ export default function CatalogView({
                       {item.downloadUrl?.includes('cdn.hextapp.com') && (
                         <span className="mini-chip" style={{ color: '#34d399', background: 'rgba(16,185,129,0.14)' }}>
                           Nexus CDN
+                        </span>
+                      )}
+                      {item.securityVerification?.verified && (
+                        <span
+                          className="mini-chip"
+                          title="Verificado por VirusTotal + ClamAV/YARA"
+                          style={{
+                            color: '#34d399',
+                            background: 'rgba(16,185,129,0.16)',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 3,
+                          }}
+                        >
+                          <ShieldCheck size={11} /> Verificado
                         </span>
                       )}
                       {item.currentVersion && <span className="mini-chip">v{item.currentVersion}</span>}

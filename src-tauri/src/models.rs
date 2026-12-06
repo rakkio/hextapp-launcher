@@ -105,6 +105,12 @@ pub struct LibraryItem {
     pub isolation: IsolationPolicy,
     #[serde(default)]
     pub compat: CompatSettings,
+    #[serde(default)]
+    pub playtime_seconds: u64,
+    #[serde(default)]
+    pub last_played_at: Option<u64>,
+    #[serde(default)]
+    pub is_favorite: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,11 +127,30 @@ pub struct ExecutableCandidate {
 pub struct DownloadProgress {
     pub task_id: String,
     pub item_id: String,
-    pub stage: String, // "downloading" | "extracting" | "detecting" | "done" | "error"
+    #[serde(default)]
+    pub title: String,
+    pub stage: String, // "downloading" | "paused" | "extracting" | "done" | "cancelled" | "error"
     pub progress: f64, // 0.0 .. 100.0
     pub downloaded_bytes: u64,
     pub total_bytes: u64,
+    #[serde(default)]
+    pub speed_mbps: Option<f64>,
+    #[serde(default)]
+    pub can_pause: bool,
     pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EmulatorInputMode {
+    Keyboard,
+    Gamepad,
+}
+
+impl Default for EmulatorInputMode {
+    fn default() -> Self {
+        Self::Keyboard
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -134,6 +159,8 @@ pub struct LauncherSettings {
     pub games_dir: String,
     pub emulators_dir: String,
     pub delete_archive_after_extract: bool,
+    #[serde(default)]
+    pub emulator_input_mode: EmulatorInputMode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

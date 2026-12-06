@@ -7,6 +7,16 @@ export default defineConfig({
   server: {
     port: 1420,
     strictPort: true,
+    watch: {
+      ignored: ['**/src-tauri/target/**'],
+    },
+    proxy: {
+      '/graphql': {
+        target: 'https://api.hextapp.com',
+        changeOrigin: true,
+        secure: true,
+      },
+    },
   },
   build: {
     outDir: 'dist',

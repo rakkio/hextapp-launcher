@@ -2750,3 +2750,135 @@ button:focus-visible {
   line-height: 1.55;
   white-space: pre-line;
 }
+
+/* ── Custom Hextapp Context Menu (replaces default browser right-click) ── */
+.hext-ctx-menu {
+  position: fixed;
+  z-index: 9999;
+  min-width: 236px;
+  max-width: 288px;
+  padding: 6px;
+  border-radius: 14px;
+  background: rgba(15, 16, 28, 0.94);
+  backdrop-filter: blur(18px) saturate(150%);
+  -webkit-backdrop-filter: blur(18px) saturate(150%);
+  border: 1px solid rgba(167, 139, 250, 0.25);
+  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.04) inset;
+  animation: hextCtxIn 110ms cubic-bezier(0.16, 1, 0.3, 1);
+  user-select: none;
+}
+
+[data-theme="light"] .hext-ctx-menu {
+  background: rgba(255, 255, 255, 0.95);
+  border: 1px solid rgba(124, 58, 237, 0.2);
+  box-shadow: 0 18px 42px rgba(15, 23, 42, 0.16);
+}
+
+@keyframes hextCtxIn {
+  from {
+    opacity: 0;
+    transform: scale(0.96) translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+.hext-ctx-header {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 10px 8px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+[data-theme="light"] .hext-ctx-header {
+  border-bottom-color: rgba(15, 23, 42, 0.08);
+}
+
+.hext-ctx-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hext-ctx-sub {
+  font-size: 10.5px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.hext-ctx-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: left;
+  transition: background 100ms ease, color 100ms ease;
+}
+
+.hext-ctx-item:hover:not(:disabled) {
+  background: rgba(124, 58, 237, 0.22);
+  color: #fff;
+}
+
+[data-theme="light"] .hext-ctx-item:hover:not(:disabled) {
+  background: rgba(124, 58, 237, 0.12);
+  color: #4c1d95;
+}
+
+.hext-ctx-item:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.hext-ctx-left {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.hext-ctx-shortcut {
+  font-size: 10.5px;
+  color: var(--muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.hext-ctx-danger {
+  color: #f87171;
+}
+
+.hext-ctx-danger:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.18) !important;
+  color: #fecaca !important;
+}
+
+[data-theme="light"] .hext-ctx-danger:hover:not(:disabled) {
+  color: #b91c1c !important;
+}
+
+.hext-ctx-divider {
+  height: 1px;
+  margin: 5px 6px;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+[data-theme="light"] .hext-ctx-divider {
+  background: rgba(15, 23, 42, 0.08);
+}

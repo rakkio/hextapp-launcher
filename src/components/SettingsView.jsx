@@ -189,7 +189,7 @@ export default function SettingsView({ settings, onSaved, onNotify }) {
           </h2>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
             <div>
-              <div style={{ fontSize: 13.5, fontWeight: 700 }}>Hextapp Launcher v0.1.1</div>
+              <div style={{ fontSize: 13.5, fontWeight: 700 }}>Hextapp Launcher v0.1.2</div>
               <div className="subtitle" style={{ fontSize: 12 }}>
                 {updateResult?.updateAvailable
                   ? `Nueva release disponible: v${updateResult.latestVersion}`

@@ -83,6 +83,17 @@ const SEARCH_ITEMS_QUERY = `
           name
           slug
         }
+        securityVerification {
+          verified
+          sha256
+          virustotalUrl
+          scanner
+          scannedFile
+          malicious
+          realMalwareHits
+          verdict
+          checkedAt
+        }
       }
     }
   }
@@ -108,6 +119,17 @@ const ITEM_DETAIL_QUERY = `
       id
       currentDownloadUrl
       downloadUrl
+      securityVerification {
+        verified
+        sha256
+        virustotalUrl
+        scanner
+        scannedFile
+        malicious
+        realMalwareHits
+        verdict
+        checkedAt
+      }
       versions {
         version
         size
@@ -164,6 +186,27 @@ async function runGraphql(query, variables = {}) {
   return json.data;
 }
 
+export function isApplePlatformItem(item) {
+  const platform = (item?.platform || '').toUpperCase();
+  const contentType = (item?.contentType || '').toLowerCase();
+  const rawSlug = (item?.slug || '').toLowerCase();
+  const rawCat = (item?.category?.slug || '').toLowerCase();
+  const dlUrl = (item?.currentDownloadUrl || item?.downloadUrl || '').toLowerCase();
+  return (
+    platform === 'MACOS' ||
+    platform === 'MAC' ||
+    platform === 'IOS' ||
+    contentType === 'ipa' ||
+    contentType === 'dmg' ||
+    rawSlug.includes('-macos') ||
+    rawSlug.includes('-ios') ||
+    rawCat.includes('macos') ||
+    rawCat === 'ios' ||
+    dlUrl.endsWith('.dmg') ||
+    dlUrl.endsWith('.ipa')
+  );
+}
+
 export function inferItemKind(item) {
   const rawCat = (item?.category?.slug || '').toLowerCase();
   const normalizedCat = rawCat.replace(/-retro$/, '');
@@ -173,6 +216,10 @@ export function inferItemKind(item) {
 
   if (RETRO_SLUGS.has(normalizedCat)) {
     return { itemType: 'retro', consoleSlug: normalizedCat };
+  }
+  if (isApplePlatformItem(item)) {
+    const isIos = platform === 'IOS' || contentType === 'ipa' || rawSlug.includes('-ios');
+    return { itemType: isIos ? 'ios' : 'macos', consoleSlug: null };
   }
   if (
     platform === 'ANDROID' ||
@@ -226,9 +273,12 @@ export async function fetchCatalog({
     hasNextPage: false,
   };
 
+  const allowApple = platform && ['MACOS', 'MAC', 'IOS'].includes(String(platform).toUpperCase());
+  const visibleItems = allowApple ? rawItems : rawItems.filter((it) => !isApplePlatformItem(it));
+
   return {
     pagination,
-    items: rawItems.map((it) => ({
+    items: visibleItems.map((it) => ({
       ...it,
       coverImage: it.steam?.header || it.steam?.capsule || it.logo?.url || null,
       heroImage: it.steam?.hero || it.steam?.header || it.logo?.url || null,
