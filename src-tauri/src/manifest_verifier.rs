@@ -268,3 +268,316 @@ pub async fn report_dead_http_mirror(api_base: String, slug: String) -> Result<b
         .map_err(|e| e.to_string())?;
     Ok(resp.status().is_success())
 }
+
+async fn ensure_gofile_guest_token(client: &reqwest::Client) -> Result<String, String> {
+    let resp = client
+        .post("https://api.gofile.io/accounts")
+        .send()
+        .await
+        .map_err(|e| format!("GoFile guest auth error: {}", e))?;
+    let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    json.get("data")
+        .and_then(|d| d.get("token"))
+        .and_then(|t| t.as_str())
+        .map(|s| s.to_string())
+        .ok_or_else(|| "GoFile guest token missing".to_string())
+}
+
+async fn resolve_gofile_direct_url(
+    client: &reqwest::Client,
+    gofile_url: &str,
+    cached_token: &mut Option<String>,
+) -> Result<String, String> {
+    let code = gofile_url
+        .split("/d/")
+        .nth(1)
+        .and_then(|s| s.split(['/', '?', '#']).next())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("Invalid GoFile URL: {}", gofile_url))?;
+
+    if cached_token.is_none() {
+        *cached_token = Some(ensure_gofile_guest_token(client).await?);
+    }
+    let token = cached_token.as_deref().unwrap_or("");
+    let api_url = format!("https://api.gofile.io/contents/{}", code);
+    let resp = client
+        .get(&api_url)
+        .header("Authorization", format!("Bearer {}", token))
+        .header("X-Website-Token", "4fd6sg89d7s6")
+        .send()
+        .await
+        .map_err(|e| format!("GoFile API request failed: {}", e))?;
+
+    if resp.status().as_u16() == 404 {
+        return Err("GOFILE_DEAD: 404 Not Found".to_string());
+    }
+    let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    if json.get("status").and_then(|s| s.as_str()) != Some("ok") {
+        return Err(format!(
+            "GOFILE_DEAD: {}",
+            json.get("status").and_then(|s| s.as_str()).unwrap_or("error")
+        ));
+    }
+
+    let children = json
+        .get("data")
+        .and_then(|d| d.get("children"))
+        .and_then(|c| c.as_object())
+        .ok_or_else(|| "GOFILE_DEAD: empty folder".to_string())?;
+
+    for (_id, entry) in children {
+        if let Some(link) = entry.get("link").and_then(|l| l.as_str()) {
+            if !link.is_empty() {
+                return Ok(link.to_string());
+            }
+        }
+    }
+    Err("GOFILE_DEAD: no downloadable file in folder".to_string())
+}
+
+async fn download_url_to_file(
+    client: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+    gofile_token: Option<&str>,
+) -> Result<(), String> {
+    use futures_util::StreamExt;
+    use std::io::Write;
+
+    let mut req = client.get(url);
+    if let Some(tok) = gofile_token {
+        req = req.header("Cookie", format!("accountToken={}", tok));
+    }
+    let resp = req.send().await.map_err(|e| format!("Download error: {}", e))?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {} downloading {}", resp.status(), url));
+    }
+
+    let mut file = File::create(dest).map_err(|e| format!("Create file error: {}", e))?;
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let bytes = chunk_res.map_err(|e| format!("Stream read error: {}", e))?;
+        file.write_all(&bytes).map_err(|e| format!("Write error: {}", e))?;
+    }
+    Ok(())
+}
+
+fn copy_dir_filtered(
+    src_root: &Path,
+    dst_root: &Path,
+    only_rel_paths: Option<&std::collections::HashSet<String>>,
+) -> Result<usize, String> {
+    let mut copied = 0usize;
+    let mut stack = vec![src_root.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let entries = std::fs::read_dir(&cur).map_err(|e| e.to_string())?;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            let rel = p
+                .strip_prefix(src_root)
+                .map_err(|e| e.to_string())?
+                .to_string_lossy()
+                .replace('\\', "/");
+            if let Some(filter) = only_rel_paths {
+                if !filter.contains(&rel) {
+                    continue;
+                }
+            }
+            if let Some(target) = safe_join(dst_root, &rel) {
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                std::fs::copy(&p, &target).map_err(|e| format!("Copy {} failed: {}", rel, e))?;
+                copied += 1;
+            }
+        }
+    }
+    Ok(copied)
+}
+
+async fn download_chunks_and_extract(
+    api_base: String,
+    slug: String,
+    install_dir: String,
+    only_repair_paths: Option<Vec<String>>,
+) -> Result<ManifestVerifyReport, String> {
+    let raw_resp = fetch_remote_manifest(api_base.clone(), slug.clone()).await?;
+    let manifest = raw_resp
+        .get("manifest")
+        .cloned()
+        .unwrap_or_else(|| raw_resp.clone());
+
+    let mut chunks = manifest
+        .get("chunks")
+        .and_then(|c| c.as_array())
+        .cloned()
+        .ok_or_else(|| "Manifest does not contain 'chunks' array".to_string())?;
+    if chunks.is_empty() {
+        return Err("Manifest has 0 chunks".to_string());
+    }
+    chunks.sort_by_key(|c| c.get("i").and_then(|v| v.as_u64()).unwrap_or(0));
+
+    let archive_name = manifest
+        .get("archive")
+        .and_then(|a| a.get("name"))
+        .and_then(|n| n.as_str())
+        .unwrap_or("package.nx6r")
+        .to_string();
+    let expected_archive_sha = manifest
+        .get("archive")
+        .and_then(|a| a.get("sha256"))
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let work_dir = std::env::temp_dir().join(format!("hextapp_repair_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(300))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let mut gofile_token: Option<String> = None;
+    let assembled_path = work_dir.join(&archive_name);
+    let mut chunk_paths: Vec<PathBuf> = Vec::with_capacity(chunks.len());
+
+    for (idx, ch) in chunks.iter().enumerate() {
+        let urls = ch
+            .get("u")
+            .and_then(|u| u.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let expected_chunk_sha = ch.get("h").and_then(|h| h.as_str()).unwrap_or("");
+        let chunk_file = work_dir.join(format!("chunk_{:04}.part", idx));
+
+        let mut downloaded = false;
+        let mut last_err = String::from("No mirror URLs for chunk");
+
+        for u_val in urls {
+            let Some(mirror_url) = u_val.as_str() else { continue };
+            let dl_res = if mirror_url.contains("gofile.io/d/") {
+                match resolve_gofile_direct_url(&client, mirror_url, &mut gofile_token).await {
+                    Ok(direct) => download_url_to_file(&client, &direct, &chunk_file, gofile_token.as_deref()).await,
+                    Err(e) => Err(e),
+                }
+            } else {
+                download_url_to_file(&client, mirror_url, &chunk_file, None).await
+            };
+
+            match dl_res {
+                Ok(()) => {
+                    if !expected_chunk_sha.is_empty() {
+                        let actual_sha = sha256_file(&chunk_file)?;
+                        if !actual_sha.eq_ignore_ascii_case(expected_chunk_sha) {
+                            last_err = format!("Chunk {} SHA-256 mismatch", idx);
+                            let _ = std::fs::remove_file(&chunk_file);
+                            continue;
+                        }
+                    }
+                    downloaded = true;
+                    break;
+                }
+                Err(e) => {
+                    last_err = e;
+                }
+            }
+        }
+
+        if !downloaded {
+            if last_err.contains("GOFILE_DEAD") || last_err.contains("404") {
+                let _ = report_dead_http_mirror(api_base.clone(), slug.clone()).await;
+            }
+            let _ = std::fs::remove_dir_all(&work_dir);
+            return Err(format!("Failed to download chunk {}: {}", idx, last_err));
+        }
+        chunk_paths.push(chunk_file);
+    }
+
+    // Reassemble chunks into archive_name (or extract directly if single chunk)
+    {
+        use std::io::{Read, Write};
+        let mut out = File::create(&assembled_path).map_err(|e| e.to_string())?;
+        let mut buf = vec![0u8; 1024 * 1024];
+        for cp in &chunk_paths {
+            let mut f = File::open(cp).map_err(|e| e.to_string())?;
+            loop {
+                let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            }
+            let _ = std::fs::remove_file(cp);
+        }
+    }
+
+    if !expected_archive_sha.is_empty() {
+        let actual = sha256_file(&assembled_path)?;
+        if !actual.eq_ignore_ascii_case(&expected_archive_sha) {
+            let _ = std::fs::remove_dir_all(&work_dir);
+            return Err("Reassembled archive SHA-256 mismatch".to_string());
+        }
+    }
+
+    let extract_stage = work_dir.join("extracted");
+    std::fs::create_dir_all(&extract_stage).map_err(|e| e.to_string())?;
+
+    let assembled_clone = assembled_path.clone();
+    let stage_clone = extract_stage.clone();
+    tokio::task::spawn_blocking(move || crate::nexus_extractor::extract_archive(&assembled_clone, &stage_clone))
+        .await
+        .map_err(|e| format!("Extract join error: {}", e))??;
+
+    let install_root = PathBuf::from(&install_dir);
+    std::fs::create_dir_all(&install_root).map_err(|e| e.to_string())?;
+
+    let filter_set: Option<std::collections::HashSet<String>> = only_repair_paths.map(|paths| {
+        paths.into_iter().map(|p| p.replace('\\', "/")).collect()
+    });
+    copy_dir_filtered(&extract_stage, &install_root, filter_set.as_ref())?;
+    let _ = std::fs::remove_dir_all(&work_dir);
+
+    verify_install_manifest(install_dir, manifest).await
+}
+
+#[tauri::command]
+pub async fn install_from_chunked_manifest(
+    api_base: String,
+    slug: String,
+    install_dir: String,
+) -> Result<ManifestVerifyReport, String> {
+    download_chunks_and_extract(api_base, slug, install_dir, None).await
+}
+
+#[tauri::command]
+pub async fn repair_install_from_manifest(
+    api_base: String,
+    slug: String,
+    install_dir: String,
+) -> Result<ManifestVerifyReport, String> {
+    let raw_resp = fetch_remote_manifest(api_base.clone(), slug.clone()).await?;
+    let manifest = raw_resp
+        .get("manifest")
+        .cloned()
+        .unwrap_or_else(|| raw_resp.clone());
+
+    let pre_report = verify_install_manifest(install_dir.clone(), manifest).await?;
+    if pre_report.ok {
+        return Ok(pre_report);
+    }
+
+    let mut repair_paths: Vec<String> = Vec::new();
+    for f in pre_report.missing_files {
+        repair_paths.push(f.path);
+    }
+    for f in pre_report.corrupted_files {
+        repair_paths.push(f.path);
+    }
+
+    download_chunks_and_extract(api_base, slug, install_dir, Some(repair_paths)).await
+}

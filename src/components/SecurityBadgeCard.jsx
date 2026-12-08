@@ -8,6 +8,7 @@ export default function SecurityBadgeCard({ item, apiBase = DEFAULT_API_BASE, on
   const [secData, setSecData] = useState(null);
   const [loading, setLoading] = useState(false);
   const [verifying, setVerifying] = useState(false);
+  const [repairing, setRepairing] = useState(false);
   const [verifyRes, setVerifyRes] = useState(null);
   const [copied, setCopied] = useState(false);
 
@@ -73,6 +74,30 @@ export default function SecurityBadgeCard({ item, apiBase = DEFAULT_API_BASE, on
       onNotify?.(`Error verificando integridad: ${err}`);
     } finally {
       setVerifying(false);
+    }
+  };
+
+  const runRepairNow = async () => {
+    if (!installDir || !slug) return;
+    setRepairing(true);
+    try {
+      const report = await invokeCmd('repair_install_from_manifest', {
+        apiBase,
+        slug,
+        installDir,
+      });
+      setVerifyRes(report);
+      if (report?.ok) {
+        onNotify?.(`Reparación completada: ${report.verifiedFiles}/${report.totalFiles} archivos verificados.`);
+      } else {
+        onNotify?.(
+          `Reparación parcial: quedan ${report?.missingFiles?.length || 0} faltantes y ${report?.corruptedFiles?.length || 0} corruptos.`
+        );
+      }
+    } catch (err) {
+      onNotify?.(`Error reparando archivos: ${err}`);
+    } finally {
+      setRepairing(false);
     }
   };
 
@@ -228,11 +253,22 @@ export default function SecurityBadgeCard({ item, apiBase = DEFAULT_API_BASE, on
                 ⚠ Faltantes: {verifyRes.missingFiles.length} · Corruptos: {verifyRes.corruptedFiles.length} (
                 {(verifyRes.bytesToRepair / (1024 * 1024)).toFixed(1)} MB por reparar)
               </div>
-              {verifyRes.p2pMagnet && (
-                <a href={verifyRes.p2pMagnet} className="underline text-sky-300">
-                  Abrir fallback P2P (Magnet)
-                </a>
-              )}
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={repairing}
+                  onClick={runRepairNow}
+                  className="inline-flex items-center gap-1 rounded bg-emerald-600 hover:bg-emerald-500 px-2 py-1 text-white font-medium disabled:opacity-50"
+                >
+                  <Wrench className="w-3 h-3" />
+                  {repairing ? 'Descargando y reparando...' : 'Reparar ahora (Chunks)'}
+                </button>
+                {verifyRes.p2pMagnet && (
+                  <a href={verifyRes.p2pMagnet} className="underline text-sky-300">
+                    Abrir fallback P2P (Magnet)
+                  </a>
+                )}
+              </div>
             </div>
           )}
         </div>

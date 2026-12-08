@@ -3,6 +3,7 @@ mod detector;
 mod discord_rpc;
 mod emulator_input;
 mod emulators;
+pub mod integrity;
 pub mod manifest_verifier;
 pub mod models;
 mod nexus_extractor;
@@ -253,86 +254,118 @@ fn set_emulator_input_mode(
 
 #[tauri::command]
 fn get_library(state: State<'_, AppState>) -> Vec<LibraryItem> {
-    let mut lib = state.library.lock().unwrap();
-    let mut changed = false;
-    for item in lib.iter_mut() {
-        if item.item_type != "pc" {
-            continue;
-        }
-        let install_root = Path::new(&item.install_path);
-        let points_to_crack = item
-            .executable_path
-            .as_deref()
-            .map(|p| detector::is_inside_crack_dir(Path::new(p)))
-            .unwrap_or(false);
-        let points_to_unmarked_installer = !item.is_installer
-            && item
-                .executable_path
-                .as_deref()
-                .map(|p| {
-                    let ep = Path::new(p);
-                    ep.exists()
-                        && detector::detect_installer_kind(ep) != detector::InstallerKind::Generic
-                })
-                .unwrap_or(false);
-        let needs_iso_heal = !item.is_installer
-            && item
-                .executable_path
-                .as_deref()
-                .map(|p| Path::new(p).starts_with(install_root))
-                .unwrap_or(true)
-            && detector::is_uninstalled_iso_root(install_root);
-        if points_to_unmarked_installer {
-            // Installer disguised as a normal game name (e.g. `Zuma Deluxe.exe` Inno Setup).
-            // Check if it was already installed into `<install_root>\installed`, `C:\Games\<Title>`,
-            // or `C:\Games\<exe_stem>`; otherwise mark it as an installer so clicking it installs cleanly.
-            let mut search_dirs = vec![
-                pc_sandbox::installer_output_dir(install_root),
-                pc_sandbox::default_installer_target_dir(&item.title),
-            ];
-            if let Some(stem) = item
-                .executable_path
-                .as_deref()
-                .and_then(|p| Path::new(p).file_stem())
-                .and_then(|s| s.to_str())
-            {
-                search_dirs.push(pc_sandbox::default_installer_target_dir(stem));
-            }
-            let mut found_installed = None;
-            for dir in search_dirs {
-                if !dir.exists() {
+    state.library.lock().unwrap().clone()
+}
+
+/// Runs once on a background thread at startup so the UI thread is never blocked by
+/// recursive directory scans or `.exe` header reads.
+fn heal_library_in_background(app: AppHandle) {
+    std::thread::Builder::new()
+        .name("hextapp-library-heal".to_string())
+        .spawn(move || {
+            let snapshot = {
+                let state = app.state::<AppState>();
+                let lib = state.library.lock().unwrap();
+                lib.clone()
+            };
+
+            let mut updates: Vec<(String, Option<String>, bool, bool)> = Vec::new();
+            for item in &snapshot {
+                if item.item_type != "pc" {
                     continue;
                 }
-                if let Some(best) = detector::scan_pc_executables(&dir)
-                    .into_iter()
-                    .find(|c| !c.is_installer)
-                {
-                    found_installed = Some(best);
-                    break;
+                let install_root = Path::new(&item.install_path);
+                let points_to_crack = item
+                    .executable_path
+                    .as_deref()
+                    .map(|p| detector::is_inside_crack_dir(Path::new(p)))
+                    .unwrap_or(false);
+                let points_to_unmarked_installer = !item.is_installer
+                    && item
+                        .executable_path
+                        .as_deref()
+                        .map(|p| {
+                            let ep = Path::new(p);
+                            ep.exists()
+                                && detector::detect_installer_kind(ep)
+                                    != detector::InstallerKind::Generic
+                        })
+                        .unwrap_or(false);
+                let needs_iso_heal = !item.is_installer
+                    && item
+                        .executable_path
+                        .as_deref()
+                        .map(|p| Path::new(p).starts_with(install_root))
+                        .unwrap_or(true)
+                    && detector::is_uninstalled_iso_root(install_root);
+
+                if points_to_unmarked_installer {
+                    let mut search_dirs = vec![
+                        pc_sandbox::installer_output_dir(install_root),
+                        pc_sandbox::default_installer_target_dir(&item.title),
+                    ];
+                    if let Some(stem) = item
+                        .executable_path
+                        .as_deref()
+                        .and_then(|p| Path::new(p).file_stem())
+                        .and_then(|s| s.to_str())
+                    {
+                        search_dirs.push(pc_sandbox::default_installer_target_dir(stem));
+                    }
+                    let mut found_installed = None;
+                    for dir in search_dirs {
+                        if !dir.exists() {
+                            continue;
+                        }
+                        if let Some(best) = detector::scan_pc_executables(&dir)
+                            .into_iter()
+                            .find(|c| !c.is_installer)
+                        {
+                            found_installed = Some(best);
+                            break;
+                        }
+                    }
+                    if let Some(best) = found_installed {
+                        updates.push((item.id.clone(), Some(best.path), false, true));
+                    } else {
+                        updates.push((item.id.clone(), item.executable_path.clone(), true, false));
+                    }
+                } else if points_to_crack || needs_iso_heal {
+                    let cands = detector::scan_pc_executables(install_root);
+                    if let Some(best) = cands.into_iter().next() {
+                        updates.push((item.id.clone(), Some(best.path), best.is_installer, false));
+                    }
                 }
             }
-            if let Some(best) = found_installed {
-                item.executable_path = Some(best.path);
-                item.is_installer = false;
-                item.isolation.verified_sha256 = None;
-                changed = true;
-            } else {
-                item.is_installer = true;
-                changed = true;
+
+            if updates.is_empty() {
+                return;
             }
-        } else if points_to_crack || needs_iso_heal {
-            let cands = detector::scan_pc_executables(install_root);
-            if let Some(best) = cands.into_iter().next() {
-                item.executable_path = Some(best.path);
-                item.is_installer = best.is_installer;
-                changed = true;
+            let state = app.state::<AppState>();
+            let mut changed = false;
+            {
+                let mut lib = state.library.lock().unwrap();
+                for (id, new_exe, new_is_inst, clear_sha) in updates {
+                    if let Some(entry) = lib.iter_mut().find(|i| i.id == id) {
+                        if entry.executable_path != new_exe || entry.is_installer != new_is_inst {
+                            entry.executable_path = new_exe;
+                            entry.is_installer = new_is_inst;
+                            if clear_sha {
+                                entry.isolation.verified_sha256 = None;
+                            }
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    let _ = save_json(&state.data_dir.join("library.json"), &*lib);
+                }
             }
-        }
-    }
-    if changed {
-        let _ = save_json(&state.data_dir.join("library.json"), &*lib);
-    }
-    lib.clone()
+            if changed {
+                let _ = app.emit("library-updated", serde_json::json!({ "source": "auto-heal" }));
+            }
+        })
+        .ok();
 }
 
 fn is_dir_writable(dir: &Path) -> bool {
@@ -449,19 +482,23 @@ fn get_registry_json() -> String {
 }
 
 #[tauri::command]
-fn scan_executables(install_path: String, title: Option<String>) -> Vec<ExecutableCandidate> {
-    let mut list = detector::scan_pc_executables(Path::new(&install_path));
-    if let Some(t) = title {
-        let extra = pc_sandbox::default_installer_target_dir(&t);
-        if extra.exists() && extra != Path::new(&install_path) {
-            for cand in detector::scan_pc_executables(&extra) {
-                if !list.iter().any(|x| x.path == cand.path) {
-                    list.push(cand);
+async fn scan_executables(install_path: String, title: Option<String>) -> Vec<ExecutableCandidate> {
+    tokio::task::spawn_blocking(move || {
+        let mut list = detector::scan_pc_executables(Path::new(&install_path));
+        if let Some(t) = title {
+            let extra = pc_sandbox::default_installer_target_dir(&t);
+            if extra.exists() && extra != Path::new(&install_path) {
+                for cand in detector::scan_pc_executables(&extra) {
+                    if !list.iter().any(|x| x.path == cand.path) {
+                        list.push(cand);
+                    }
                 }
             }
         }
-    }
-    list
+        list
+    })
+    .await
+    .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -1121,6 +1158,25 @@ fn create_desktop_shortcut(state: State<'_, AppState>, item_id: String) -> Resul
 }
 
 #[tauri::command]
+async fn verify_game_integrity(
+    state: State<'_, AppState>,
+    item_id: String,
+    rebuild_baseline: Option<bool>,
+) -> Result<integrity::IntegrityReport, String> {
+    let item = {
+        let lib = state.library.lock().unwrap();
+        lib.iter()
+            .find(|i| i.id == item_id)
+            .cloned()
+            .ok_or_else(|| "Juego no encontrado en la biblioteca".to_string())?
+    };
+    let rebuild = rebuild_baseline.unwrap_or(false);
+    tokio::task::spawn_blocking(move || integrity::verify_library_item(&item, rebuild))
+        .await
+        .map_err(|e| format!("Error verificando integridad: {e}"))
+}
+
+#[tauri::command]
 fn set_item_isolation_policy(
     state: State<'_, AppState>,
     item_id: String,
@@ -1138,7 +1194,7 @@ fn set_item_isolation_policy(
 }
 
 #[tauri::command]
-fn check_item_exe_reputation(
+async fn check_item_exe_reputation(
     state: State<'_, AppState>,
     item_id: String,
 ) -> Result<ExeReputationReport, String> {
@@ -1152,7 +1208,9 @@ fn check_item_exe_reputation(
             .clone()
             .ok_or_else(|| "No executable selected for this game".to_string())?
     };
-    pc_sandbox::compute_exe_reputation(Path::new(&exe))
+    tokio::task::spawn_blocking(move || pc_sandbox::compute_exe_reputation(Path::new(&exe)))
+        .await
+        .map_err(|e| format!("Reputation task error: {e}"))?
 }
 
 #[derive(serde::Serialize)]
@@ -2394,6 +2452,8 @@ pub fn run() {
                 discord,
             });
 
+            heal_library_in_background(app.handle().clone());
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -2431,6 +2491,7 @@ pub fn run() {
             export_item_saves,
             apply_item_firewall_elevated,
             launch_game,
+            verify_game_integrity,
             open_install_folder,
             find_game_redistributables,
             install_game_redistributables,
@@ -2448,6 +2509,8 @@ pub fn run() {
             manifest_verifier::fetch_remote_manifest,
             manifest_verifier::fetch_remote_security_badge,
             manifest_verifier::report_dead_http_mirror,
+            manifest_verifier::install_from_chunked_manifest,
+            manifest_verifier::repair_install_from_manifest,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Hextapp Launcher");
