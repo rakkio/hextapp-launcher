@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  CheckCircle2,
   Clock,
   Compass,
   Copy,
@@ -11,8 +12,10 @@ import {
   Gamepad2,
   Globe,
   Play,
+  RefreshCw,
   Save,
   Shield,
+  ShieldCheck,
   Star,
   Trash2,
   Upload,
@@ -61,6 +64,27 @@ export default function LibraryView({ library, onLaunch, onRefresh, onNavigate, 
   const [capabilities, setCapabilities] = useState({ vmSupported: false, appcontainerSupported: true });
   const [filterType, setFilterType] = useState('all');
   const [filterQuery, setFilterQuery] = useState('');
+  const [verifyFor, setVerifyFor] = useState(null);
+  const [verifyBusy, setVerifyBusy] = useState(false);
+  const [verifyReport, setVerifyReport] = useState(null);
+
+  const runIntegrityCheck = async (item, rebuildBaseline = false) => {
+    setVerifyFor(item);
+    setVerifyBusy(true);
+    setVerifyReport(null);
+    try {
+      const report = await invokeCmd('verify_game_integrity', {
+        itemId: item.id,
+        rebuildBaseline,
+      });
+      setVerifyReport(report);
+    } catch (err) {
+      onNotify?.(err?.message || String(err), 'error');
+      setVerifyFor(null);
+    } finally {
+      setVerifyBusy(false);
+    }
+  };
 
   useEffect(() => {
     invokeCmd('get_sandbox_capabilities')
@@ -378,6 +402,12 @@ export default function LibraryView({ library, onLaunch, onRefresh, onNavigate, 
       );
     }
     items.push(
+      {
+        id: 'verify-integrity',
+        label: 'Verificar integridad de archivos',
+        icon: ShieldCheck,
+        onClick: () => runIntegrityCheck(item, false),
+      },
       {
         id: 'copy-path',
         label: 'Copiar ruta del juego',
@@ -859,6 +889,132 @@ export default function LibraryView({ library, onLaunch, onRefresh, onNavigate, 
                   </button>
                 </div>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {verifyFor && (
+        <div className="modal-backdrop" onClick={() => !verifyBusy && setVerifyFor(null)}>
+          <div className="modal" style={{ maxWidth: 540 }} onClick={(e) => e.stopPropagation()}>
+            <h3 style={{ marginTop: 0, display: 'flex', alignItems: 'center', gap: 8 }}>
+              <ShieldCheck size={18} color="#34d399" /> Verificación de integridad — {verifyFor.title}
+            </h3>
+
+            {verifyBusy ? (
+              <div style={{ padding: '24px 0', textAlign: 'center', color: 'var(--muted)' }}>
+                <RefreshCw size={22} style={{ marginBottom: 8 }} />
+                <div style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--text)' }}>
+                  Analizando cabecera binaria y huellas SHA-256...
+                </div>
+                <div style={{ fontSize: 12, marginTop: 4 }}>
+                  Comprobando archivos faltantes, truncados o corruptos en disco.
+                </div>
+              </div>
+            ) : verifyReport ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                <div
+                  style={{
+                    padding: '12px 14px',
+                    borderRadius: 12,
+                    border:
+                      verifyReport.status === 'corrupted'
+                        ? '1px solid rgba(239,68,68,0.45)'
+                        : verifyReport.status === 'warning'
+                        ? '1px solid rgba(245,158,11,0.45)'
+                        : '1px solid rgba(16,185,129,0.45)',
+                    background:
+                      verifyReport.status === 'corrupted'
+                        ? 'rgba(239,68,68,0.1)'
+                        : verifyReport.status === 'warning'
+                        ? 'rgba(245,158,11,0.1)'
+                        : 'rgba(16,185,129,0.1)',
+                    fontSize: 13,
+                  }}
+                >
+                  <div style={{ fontWeight: 700, marginBottom: 4, display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <CheckCircle2 size={15} />
+                    {verifyReport.status === 'ok'
+                      ? 'Integridad verificada (100% sano)'
+                      : verifyReport.status === 'baseline_created'
+                      ? 'Huella SHA-256 registrada'
+                      : verifyReport.status === 'warning'
+                      ? 'Verificado con advertencias'
+                      : 'Corrupción o archivos faltantes detectados'}
+                  </div>
+                  <div style={{ color: 'var(--muted)' }}>{verifyReport.summary}</div>
+                </div>
+
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 8, fontSize: 12 }}>
+                  <div className="card" style={{ padding: 10 }}>
+                    <div style={{ color: 'var(--muted)' }}>Archivos OK</div>
+                    <strong>
+                      {verifyReport.okFiles} / {verifyReport.totalFilesChecked}
+                    </strong>
+                  </div>
+                  <div className="card" style={{ padding: 10 }}>
+                    <div style={{ color: 'var(--muted)' }}>Tamaño total</div>
+                    <strong>{(verifyReport.totalBytes / (1024 * 1024)).toFixed(1)} MB</strong>
+                  </div>
+                  <div className="card" style={{ padding: 10 }}>
+                    <div style={{ color: 'var(--muted)' }}>Tiempo</div>
+                    <strong>{(verifyReport.elapsedMs / 1000).toFixed(2)}s</strong>
+                  </div>
+                </div>
+
+                {verifyReport.exeSha256 && (
+                  <div style={{ fontSize: 11, color: 'var(--muted)', wordBreak: 'break-all' }}>
+                    <strong>SHA-256 ejecutable:</strong> <code>{verifyReport.exeSha256}</code>
+                  </div>
+                )}
+
+                {verifyReport.missingFiles?.length > 0 && (
+                  <div style={{ fontSize: 12, color: '#f87171' }}>
+                    <strong>Faltantes ({verifyReport.missingFiles.length}):</strong>
+                    <ul style={{ margin: '4px 0 0 16px', maxHeight: 110, overflowY: 'auto' }}>
+                      {verifyReport.missingFiles.slice(0, 20).map((f) => (
+                        <li key={f}>{f}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {verifyReport.corruptedFiles?.length > 0 && (
+                  <div style={{ fontSize: 12, color: '#f87171' }}>
+                    <strong>Corruptos / modificados ({verifyReport.corruptedFiles.length}):</strong>
+                    <ul style={{ margin: '4px 0 0 16px', maxHeight: 110, overflowY: 'auto' }}>
+                      {verifyReport.corruptedFiles.slice(0, 20).map((f) => (
+                        <li key={f}>{f}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {verifyReport.warnings?.length > 0 && (
+                  <div style={{ fontSize: 12, color: '#fbbf24' }}>
+                    <strong>Advertencias:</strong>
+                    <ul style={{ margin: '4px 0 0 16px' }}>
+                      {verifyReport.warnings.map((w, i) => (
+                        <li key={i}>{w}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            ) : null}
+
+            <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, marginTop: 18 }}>
+              <button
+                className="btn"
+                disabled={verifyBusy}
+                onClick={() => runIntegrityCheck(verifyFor, true)}
+                title="Actualiza la huella SHA-256 guardada si aplicaste un mod o parche intencionalmente"
+              >
+                <RefreshCw size={14} /> Recalcular huella
+              </button>
+              <button className="btn btn-primary" disabled={verifyBusy} onClick={() => setVerifyFor(null)}>
+                Cerrar
+              </button>
             </div>
           </div>
         </div>

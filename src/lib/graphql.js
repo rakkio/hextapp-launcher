@@ -254,30 +254,54 @@ export async function fetchCatalog({
   includeChildren = true,
   sortBy = null,
 } = {}) {
-  const data = await runGraphql(SEARCH_ITEMS_QUERY, {
-    search: search || null,
-    limit,
-    page,
-    platform: platform || null,
-    categorySlug: categorySlug || null,
-    includeChildren,
-    sortBy: sortBy || null,
-  });
+  const allowApple = platform && ['MACOS', 'MAC', 'IOS'].includes(String(platform).toUpperCase());
+  const needsClientAppleFilter = !platform && !allowApple;
 
-  const rawItems = data?.items?.items || [];
-  const pagination = data?.items?.pagination || {
+  // When filtering out iOS/macOS client-side on an unfiltered "All platforms" query,
+  // over-fetch and paginate (up to 5 pages) so we still return a full `limit` of items.
+  const requestLimit = needsClientAppleFilter ? Math.min(100, Math.max(limit * 4, 50)) : limit;
+  const maxExtraPages = needsClientAppleFilter ? 5 : 1;
+
+  let collected = [];
+  let pagination = null;
+
+  for (let offset = 0; offset < maxExtraPages; offset += 1) {
+    const currentPage = needsClientAppleFilter ? (page - 1) * maxExtraPages + 1 + offset : page;
+    const data = await runGraphql(SEARCH_ITEMS_QUERY, {
+      search: search || null,
+      limit: requestLimit,
+      page: currentPage,
+      platform: platform || null,
+      categorySlug: categorySlug || null,
+      includeChildren,
+      sortBy: sortBy || null,
+    });
+
+    const rawItems = data?.items?.items || [];
+    if (!pagination && data?.items?.pagination) {
+      pagination = data.items.pagination;
+    }
+
+    const filtered = allowApple ? rawItems : rawItems.filter((it) => !isApplePlatformItem(it));
+    collected = collected.concat(filtered);
+
+    const hasNext = Boolean(data?.items?.pagination?.hasNextPage);
+    if (!needsClientAppleFilter || collected.length >= limit || !hasNext || rawItems.length === 0) {
+      break;
+    }
+  }
+
+  const visibleItems = collected.slice(0, limit);
+  const resolvedPagination = pagination || {
     page,
     limit,
     totalPages: 1,
-    totalCount: rawItems.length,
+    totalCount: visibleItems.length,
     hasNextPage: false,
   };
 
-  const allowApple = platform && ['MACOS', 'MAC', 'IOS'].includes(String(platform).toUpperCase());
-  const visibleItems = allowApple ? rawItems : rawItems.filter((it) => !isApplePlatformItem(it));
-
   return {
-    pagination,
+    pagination: { ...resolvedPagination, page, limit },
     items: visibleItems.map((it) => ({
       ...it,
       coverImage: it.steam?.header || it.steam?.capsule || it.logo?.url || null,
@@ -298,16 +322,44 @@ export async function fetchItemReleases(slug) {
   }
 }
 
+export async function resolveItemDownloadUrls(item) {
+  const candidates = [];
+  const addUrl = (u) => {
+    if (typeof u !== 'string') return;
+    const trimmed = u.trim();
+    if (!trimmed || candidates.includes(trimmed)) return;
+    candidates.push(trimmed);
+  };
+
+  addUrl(item.downloadUrl);
+  if (item.slug) {
+    try {
+      const data = await runGraphql(ITEM_DETAIL_QUERY, { slug: item.slug });
+      const detail = data?.item;
+      if (detail) {
+        const activeVer = detail.versions?.find((v) => v.isActive) || detail.versions?.[0];
+        addUrl(detail.currentDownloadUrl);
+        addUrl(detail.downloadUrl);
+        addUrl(activeVer?.downloadLinks?.primary?.url);
+        for (const m of activeVer?.downloadLinks?.mirrors || []) {
+          addUrl(m?.url);
+        }
+      }
+    } catch {
+      /* fallback to item.id endpoint below */
+    }
+  }
+  if (item.id) {
+    addUrl(`https://api.hextapp.com/api/download/${item.id}`);
+  }
+
+  // Prefer direct HTTP hosts (B2, VPS, Buzzheavier, FileDitch) before GoFile/MediaFire web hosts
+  const direct = candidates.filter((u) => !/gofile\.io\/d\/|mediafire\.com\//i.test(u));
+  const webHosts = candidates.filter((u) => /gofile\.io\/d\/|mediafire\.com\//i.test(u));
+  return [...direct, ...webHosts];
+}
+
 export async function resolveItemDownloadUrl(item) {
-  if (item.downloadUrl) return item.downloadUrl;
-  const data = await runGraphql(ITEM_DETAIL_QUERY, { slug: item.slug });
-  const detail = data?.item;
-  if (!detail) return null;
-  const activeVer = detail.versions?.find((v) => v.isActive) || detail.versions?.[0];
-  return (
-    detail.currentDownloadUrl ||
-    detail.downloadUrl ||
-    activeVer?.downloadLinks?.primary?.url ||
-    `https://api.hextapp.com/api/download/${item.id}`
-  );
+  const urls = await resolveItemDownloadUrls(item);
+  return urls[0] || null;
 }

@@ -1,5 +1,5 @@
 import React from 'react';
-import { CheckCircle2, Compass, Download, Pause, Play, Trash2, XCircle } from 'lucide-react';
+import { CheckCircle2, Compass, Download, Pause, Play, RotateCcw, Trash2, X, XCircle } from 'lucide-react';
 import { invokeCmd } from '../lib/tauriBridge.js';
 import { useI18n } from '../lib/i18n.js';
 
@@ -19,7 +19,7 @@ function formatBytesMb(bytes) {
   return `${mb.toFixed(1)} MB`;
 }
 
-export default function DownloadsView({ tasks, onClearFinished, onNavigate, onNotify }) {
+export default function DownloadsView({ tasks, onClearFinished, onRetryTask, onDismissTask, onNavigate, onNotify }) {
   const { t } = useI18n();
   const list = Object.values(tasks).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
 
@@ -142,11 +142,36 @@ export default function DownloadsView({ tasks, onClearFinished, onNavigate, onNo
                       >
                         <XCircle size={14} /> Cancelar
                       </button>
-                    ) : isDone ? (
-                      <span className="badge badge-ok">
-                        <CheckCircle2 size={13} /> Completado
-                      </span>
-                    ) : null}
+                    ) : (
+                      <>
+                        {isDone ? (
+                          <span className="badge badge-ok">
+                            <CheckCircle2 size={13} /> Completado
+                          </span>
+                        ) : (
+                          onRetryTask && (
+                            <button
+                              className="btn btn-primary"
+                              style={{ padding: '6px 11px' }}
+                              onClick={() => onRetryTask(tk.itemId)}
+                            >
+                              <RotateCcw size={14} /> Reintentar
+                            </button>
+                          )
+                        )}
+                        {onDismissTask && (
+                          <button
+                            className="btn"
+                            style={{ padding: '6px 9px' }}
+                            title="Quitar de la lista"
+                            aria-label="Quitar de la lista"
+                            onClick={() => onDismissTask(tk.taskId)}
+                          >
+                            <X size={14} />
+                          </button>
+                        )}
+                      </>
+                    )}
                   </div>
                 </div>
 

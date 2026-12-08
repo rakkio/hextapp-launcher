@@ -24,7 +24,7 @@ import {
   fetchCategories,
   fetchItemReleases,
   inferItemKind,
-  resolveItemDownloadUrl,
+  resolveItemDownloadUrls,
 } from '../lib/graphql.js';
 import { useI18n } from '../lib/i18n.js';
 import SecurityBadgeCard from './SecurityBadgeCard.jsx';
@@ -172,12 +172,12 @@ export default function CatalogView({
 
   const handleInstallClick = async (item, itemType, consoleSlug) => {
     try {
-      const url = await resolveItemDownloadUrl(item);
-      if (!url) {
+      const urls = await resolveItemDownloadUrls(item);
+      if (!urls.length) {
         onNotify?.('No hay enlace de descarga disponible para este título.', 'warning');
         return;
       }
-      onInstall({ ...item, downloadUrl: url }, itemType, consoleSlug);
+      onInstall({ ...item, downloadUrl: urls[0], mirrorUrls: urls }, itemType, consoleSlug);
     } catch (err) {
       onNotify?.(err?.message || String(err), 'error');
     }

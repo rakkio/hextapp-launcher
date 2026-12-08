@@ -264,9 +264,13 @@ export default function App() {
     };
   }, []);
 
+  const installPayloadsRef = useRef({});
+
   const handleInstallItem = async (item, itemType, consoleSlug) => {
+    installPayloadsRef.current[item.id] = { item, itemType, consoleSlug };
     setItemTitles((prev) => ({ ...prev, [item.id]: item.name }));
     setBusyId(item.id);
+    pushToast(`Preparando descarga de ${item.name}...`, 'info', 2500);
     try {
       await invokeCmd('download_and_install_item', {
         id: item.id,
@@ -274,6 +278,7 @@ export default function App() {
         title: item.name,
         coverUrl: item.coverImage || null,
         downloadUrl: item.downloadUrl,
+        mirrorUrls: item.mirrorUrls || null,
         itemType,
         consoleSlug,
       });
@@ -655,6 +660,21 @@ export default function App() {
                 tasks={tasks}
                 onNavigate={setTab}
                 onNotify={pushToast}
+                onRetryTask={(itemId) => {
+                  const saved = installPayloadsRef.current[itemId];
+                  if (saved) {
+                    handleInstallItem(saved.item, saved.itemType, saved.consoleSlug);
+                  } else {
+                    pushToast('Busca el título en Explorar para reintentar la descarga.', 'info');
+                  }
+                }}
+                onDismissTask={(taskId) =>
+                  setTasks((prev) => {
+                    const next = { ...prev };
+                    delete next[taskId];
+                    return next;
+                  })
+                }
                 onClearFinished={() =>
                   setTasks((prev) => {
                     const next = {};

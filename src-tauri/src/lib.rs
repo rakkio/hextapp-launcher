@@ -1368,6 +1368,7 @@ async fn download_and_install_item(
     title: String,
     cover_url: Option<String>,
     download_url: String,
+    mirror_urls: Option<Vec<String>>,
     item_type: String,
     console_slug: Option<String>,
 ) -> Result<LibraryItem, String> {
@@ -1403,6 +1404,81 @@ async fn download_and_install_item(
     let install_dir = games_root.join(&slug);
     fs::create_dir_all(&downloads_dir).map_err(|e| e.to_string())?;
 
+    let log_dir = app.path().app_data_dir().ok();
+    let write_log = |msg: &str| {
+        if let Some(ref d) = log_dir {
+            let _ = fs::create_dir_all(d);
+            if let Ok(mut lf) = fs::OpenOptions::new().create(true).append(true).open(d.join("launcher.log")) {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let _ = writeln!(lf, "[{ts}] [{slug}] {msg}");
+            }
+        }
+    };
+    write_log(&format!("start install id={id} url={download_url}"));
+
+    // 1. Prefer chunked/parts manifest when available on api.hextapp.com
+    let mut installed_via_chunks = false;
+    if let Ok(raw_manifest) = manifest_verifier::fetch_remote_manifest(
+        "https://api.hextapp.com".to_string(),
+        slug.clone(),
+    )
+    .await
+    {
+        let manifest_obj = raw_manifest.get("manifest").unwrap_or(&raw_manifest);
+        let has_chunks = manifest_obj
+            .get("chunks")
+            .and_then(|c| c.as_array())
+            .map(|a| !a.is_empty())
+            .unwrap_or(false);
+        if has_chunks {
+            write_log("chunked manifest found, attempting install_from_chunked_manifest");
+            emit_progress(
+                &app,
+                DownloadProgress {
+                    task_id: task_id.clone(),
+                    item_id: id.clone(),
+                    title: title.clone(),
+                    stage: "downloading".into(),
+                    progress: 5.0,
+                    downloaded_bytes: 0,
+                    total_bytes: 0,
+                    speed_mbps: None,
+                    can_pause: false,
+                    message: "Descargando partes verificadas (chunks)...".into(),
+                },
+            );
+            match manifest_verifier::install_from_chunked_manifest(
+                "https://api.hextapp.com".to_string(),
+                slug.clone(),
+                install_dir.to_string_lossy().to_string(),
+            )
+            .await
+            {
+                Ok(report) if report.ok || report.missing_files.is_empty() => {
+                    write_log(&format!(
+                        "chunked install OK (verified={} corrupted_post_minify={})",
+                        report.verified_files,
+                        report.corrupted_files.len()
+                    ));
+                    installed_via_chunks = true;
+                }
+                Ok(report) => {
+                    write_log(&format!(
+                        "chunked install incomplete: missing={} corrupted={}",
+                        report.missing_files.len(),
+                        report.corrupted_files.len()
+                    ));
+                }
+                Err(err) => {
+                    write_log(&format!("chunked install failed, falling back to single mirror: {err}"));
+                }
+            }
+        }
+    }
+
     let filename = download_url
         .split('?')
         .next()
@@ -1410,227 +1486,315 @@ async fn download_and_install_item(
         .filter(|s| !s.is_empty())
         .unwrap_or("package.nx6r")
         .to_string();
-    let mut archive_path = downloads_dir.join(&filename);
+    let mut archive_path;
 
-    let is_gofile = download_url.to_ascii_lowercase().contains("gofile.io/d/");
-    let is_mediafire = download_url.to_ascii_lowercase().contains("mediafire.com/");
+    if !installed_via_chunks {
+        let mut raw_candidates: Vec<String> = Vec::new();
+        let mut push_candidate = |u: &str| {
+            let trimmed = u.trim();
+            if !trimmed.is_empty() && !raw_candidates.iter().any(|x| x == trimmed) {
+                raw_candidates.push(trimmed.to_string());
+            }
+        };
+        push_candidate(&download_url);
+        if let Some(ref extra) = mirror_urls {
+            for u in extra {
+                push_candidate(u);
+            }
+        }
+        let mut direct_candidates: Vec<String> = Vec::new();
+        let mut web_candidates: Vec<String> = Vec::new();
+        for u in raw_candidates {
+            let low = u.to_ascii_lowercase();
+            if low.contains("gofile.io/d/") || low.contains("mediafire.com/") {
+                web_candidates.push(u);
+            } else {
+                direct_candidates.push(u);
+            }
+        }
+        let mut candidates = direct_candidates;
+        candidates.extend(web_candidates);
+        if candidates.is_empty() {
+            candidates.push(download_url.clone());
+        }
 
-    // Para Gofile, intentar primero resolver por API del backend (que ya rota entre mirrors activos).
-    let mut resolved_direct_url: Option<String> = None;
-    if is_gofile || download_url.starts_with("http://") {
-        let probe_url = format!("https://api.hextapp.com/api/download/{id}?json=1");
-        if let Ok(resp) = reqwest::Client::new().get(&probe_url).send().await {
-            if resp.status().is_success() {
-                if let Ok(json) = resp.json::<serde_json::Value>().await {
-                    if let Some(u) = json
-                        .get("data")
-                        .and_then(|d| d.get("url"))
-                        .and_then(|u| u.as_str())
-                        .filter(|u| u.starts_with("https://") && !u.contains("gofile.io/d/"))
-                    {
-                        resolved_direct_url = Some(u.to_string());
+        let total_mirrors = candidates.len();
+        let mut final_err: Option<String> = None;
+
+        for (mirror_idx, active_url) in candidates.iter().enumerate() {
+            if cancel_flag.load(Ordering::SeqCst) {
+                final_err = Some("Descarga cancelada por el usuario.".to_string());
+                break;
+            }
+            write_log(&format!("mirror {}/{}: {}", mirror_idx + 1, total_mirrors, active_url));
+
+            let active_filename = active_url
+                .split('?')
+                .next()
+                .and_then(|s| s.rsplit('/').next())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&filename)
+                .to_string();
+            archive_path = downloads_dir.join(&active_filename);
+
+            let is_gofile_m = active_url.to_ascii_lowercase().contains("gofile.io/d/");
+            let is_mediafire_m = active_url.to_ascii_lowercase().contains("mediafire.com/");
+
+            let mut resolved_direct_m: Option<String> = None;
+            if is_gofile_m || active_url.starts_with("http://") {
+                let probe_url = format!("https://api.hextapp.com/api/download/{id}?json=1");
+                if let Ok(resp) = reqwest::Client::new().get(&probe_url).send().await {
+                    if resp.status().is_success() {
+                        if let Ok(json) = resp.json::<serde_json::Value>().await {
+                            if let Some(u) = json
+                                .get("data")
+                                .and_then(|d| d.get("url"))
+                                .and_then(|u| u.as_str())
+                                .filter(|u| u.starts_with("https://") && !u.contains("gofile.io/d/"))
+                            {
+                                resolved_direct_m = Some(u.to_string());
+                            }
+                        }
                     }
                 }
             }
-        }
-    }
 
-    let is_web_host = (is_gofile && resolved_direct_url.is_none()) || is_mediafire;
+            let is_web_host_m = (is_gofile_m && resolved_direct_m.is_none()) || is_mediafire_m;
+            let effective_m = if let Some(ref direct) = resolved_direct_m {
+                direct.clone()
+            } else if active_url.starts_with("http://") {
+                format!("https://api.hextapp.com/api/download/{id}")
+            } else {
+                active_url.clone()
+            };
 
-    let effective_url = if let Some(ref direct) = resolved_direct_url {
-        direct.clone()
-    } else if download_url.starts_with("http://") {
-        format!("https://api.hextapp.com/api/download/{id}")
-    } else {
-        download_url.clone()
-    };
-
-    let dl_res = if is_web_host {
-        download_via_webview(
-            &app,
-            &task_id,
-            &id,
-            &title,
-            &slug,
-            &download_url,
-            &downloads_dir,
-            Arc::clone(&cancel_flag),
-        )
-        .await
-        .map(|p| {
-            archive_path = p;
-        })
-    } else {
-        match download_file(
-            &app,
-            &task_id,
-            &id,
-            &title,
-            &effective_url,
-            &archive_path,
-            Arc::clone(&cancel_flag),
-            Arc::clone(&pause_flag),
-        )
-        .await
-        {
-            Ok(()) => Ok(()),
-            Err(err) if err.contains("WEB_PAGE_FALLBACK") => download_via_webview(
-                &app,
-                &task_id,
-                &id,
-                &title,
-                &slug,
-                &download_url,
-                &downloads_dir,
-                Arc::clone(&cancel_flag),
-            )
-            .await
-            .map(|p| {
-                archive_path = p;
-            }),
-            Err(err) => Err(err),
-        }
-    };
-
-    if let Err(err) = dl_res {
-        if !cancel_flag.load(Ordering::SeqCst) && download_url.to_ascii_lowercase().contains("gofile.io") {
-            let report_url = format!("https://api.hextapp.com/api/download/{id}/report-broken");
-            let dead = download_url.clone();
-            tokio::spawn(async move {
-                let _ = reqwest::Client::new()
-                    .post(&report_url)
-                    .json(&serde_json::json!({ "url": dead }))
-                    .send()
-                    .await;
-            });
-        }
-        state.cancellations.lock().unwrap().remove(&task_id);
-        state.pauses.lock().unwrap().remove(&task_id);
-        let stage = if cancel_flag.load(Ordering::SeqCst) {
-            "cancelled"
-        } else {
-            "error"
-        };
-        emit_progress(
-            &app,
-            DownloadProgress {
-                task_id: task_id.clone(),
-                item_id: id.clone(),
-                title: title.clone(),
-                stage: stage.into(),
-                progress: 0.0,
-                downloaded_bytes: 0,
-                total_bytes: 0,
-                speed_mbps: None,
-                can_pause: false,
-                message: err.clone(),
-            },
-        );
-        return Err(err);
-    }
-
-    let expected_bytes = nexus_extractor::expected_uncompressed_bytes(&archive_path);
-    let actual_name = archive_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(&filename)
-        .to_string();
-    emit_progress(
-        &app,
-        DownloadProgress {
-            task_id: task_id.clone(),
-            item_id: id.clone(),
-            title: title.clone(),
-            stage: "extracting".into(),
-            progress: 0.0,
-            downloaded_bytes: 0,
-            total_bytes: expected_bytes,
-            speed_mbps: None,
-            can_pause: false,
-            message: format!("Extrayendo {actual_name} con NexusCompress..."),
-        },
-    );
-
-    let archive_clone = archive_path.clone();
-    let install_clone = install_dir.clone();
-    let mut extract_handle = tauri::async_runtime::spawn_blocking(move || {
-        nexus_extractor::extract_archive(&archive_clone, &install_clone)
-    });
-
-    // Poll actual extracted bytes on disk every 250ms for real extraction progress.
-    let mut ticker = tokio::time::interval(std::time::Duration::from_millis(250));
-    let extract_res = loop {
-        tokio::select! {
-            res = &mut extract_handle => {
-                break res.map_err(|e| format!("Extraction task panicked: {e}"))?;
-            }
-            _ = ticker.tick() => {
-                let current_bytes = nexus_extractor::dir_size_bytes(&install_dir);
-                let pct = if expected_bytes > 0 {
-                    ((current_bytes as f64 / expected_bytes as f64) * 100.0).min(99.0)
-                } else {
-                    0.0
-                };
-                let mb_done = current_bytes as f64 / (1024.0 * 1024.0);
-                let mb_total = expected_bytes as f64 / (1024.0 * 1024.0);
-                let msg = if expected_bytes > 0 {
-                    format!("Extrayendo {actual_name}: {pct:.1}% ({mb_done:.1} / {mb_total:.1} MB)")
-                } else {
-                    format!("Extrayendo {actual_name}: {mb_done:.1} MB")
-                };
-                emit_progress(
+            let dl_res = if is_web_host_m {
+                download_via_webview(
                     &app,
-                    DownloadProgress {
-                        task_id: task_id.clone(),
-                        item_id: id.clone(),
-                        title: title.clone(),
-                        stage: "extracting".into(),
-                        progress: pct,
-                        downloaded_bytes: current_bytes,
-                        total_bytes: expected_bytes,
-                        speed_mbps: None,
-                        can_pause: false,
-                        message: msg,
-                    },
-                );
+                    &task_id,
+                    &id,
+                    &title,
+                    &slug,
+                    active_url,
+                    &downloads_dir,
+                    Arc::clone(&cancel_flag),
+                )
+                .await
+                .map(|p| {
+                    archive_path = p;
+                })
+            } else {
+                match download_file(
+                    &app,
+                    &task_id,
+                    &id,
+                    &title,
+                    &effective_m,
+                    &archive_path,
+                    Arc::clone(&cancel_flag),
+                    Arc::clone(&pause_flag),
+                )
+                .await
+                {
+                    Ok(()) => Ok(()),
+                    Err(err) if err.contains("WEB_PAGE_FALLBACK") => download_via_webview(
+                        &app,
+                        &task_id,
+                        &id,
+                        &title,
+                        &slug,
+                        active_url,
+                        &downloads_dir,
+                        Arc::clone(&cancel_flag),
+                    )
+                    .await
+                    .map(|p| {
+                        archive_path = p;
+                    }),
+                    Err(err) => Err(err),
+                }
+            };
+
+            if let Err(err) = dl_res {
+                write_log(&format!("mirror {} download error: {err}", mirror_idx + 1));
+                if !cancel_flag.load(Ordering::SeqCst) && active_url.to_ascii_lowercase().contains("gofile.io") {
+                    let report_url = format!("https://api.hextapp.com/api/download/{id}/report-broken");
+                    let dead = active_url.clone();
+                    tokio::spawn(async move {
+                        let _ = reqwest::Client::new()
+                            .post(&report_url)
+                            .json(&serde_json::json!({ "url": dead }))
+                            .send()
+                            .await;
+                    });
+                }
+                if !cancel_flag.load(Ordering::SeqCst) && mirror_idx + 1 < total_mirrors {
+                    emit_progress(
+                        &app,
+                        DownloadProgress {
+                            task_id: task_id.clone(),
+                            item_id: id.clone(),
+                            title: title.clone(),
+                            stage: "downloading".into(),
+                            progress: 0.0,
+                            downloaded_bytes: 0,
+                            total_bytes: 0,
+                            speed_mbps: None,
+                            can_pause: false,
+                            message: format!(
+                                "Mirror {}/{} falló, probando siguiente espejo...",
+                                mirror_idx + 1,
+                                total_mirrors
+                            ),
+                        },
+                    );
+                    final_err = Some(err);
+                    continue;
+                }
+                final_err = Some(err);
+                break;
             }
-        }
-    };
 
-    if let Err(err) = extract_res {
-        state.cancellations.lock().unwrap().remove(&task_id);
-        state.pauses.lock().unwrap().remove(&task_id);
-        let is_eof = err.to_ascii_lowercase().contains("premature eof")
-            || err.to_ascii_lowercase().contains("unexpected eof");
-        if is_eof {
-            let _ = fs::remove_file(&archive_path);
-        }
-        let msg = if is_eof {
-            format!("{err} — El archivo descargado está incompleto o truncado; reintenta la descarga.")
-        } else {
-            err
-        };
-        emit_progress(
-            &app,
-            DownloadProgress {
-                task_id: task_id.clone(),
-                item_id: id.clone(),
-                title: title.clone(),
-                stage: "error".into(),
-                progress: 0.0,
-                downloaded_bytes: 0,
-                total_bytes: 0,
-                speed_mbps: None,
-                can_pause: false,
-                message: msg.clone(),
-            },
-        );
-        return Err(msg);
-    }
+            let expected_bytes = nexus_extractor::expected_uncompressed_bytes(&archive_path);
+            let actual_name = archive_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&active_filename)
+                .to_string();
+            emit_progress(
+                &app,
+                DownloadProgress {
+                    task_id: task_id.clone(),
+                    item_id: id.clone(),
+                    title: title.clone(),
+                    stage: "extracting".into(),
+                    progress: 0.0,
+                    downloaded_bytes: 0,
+                    total_bytes: expected_bytes,
+                    speed_mbps: None,
+                    can_pause: false,
+                    message: format!("Extrayendo {actual_name} con NexusCompress..."),
+                },
+            );
 
-    if settings.delete_archive_after_extract {
-        let _ = fs::remove_file(&archive_path);
-    }
+            let archive_clone = archive_path.clone();
+            let install_clone = install_dir.clone();
+            let mut extract_handle = tauri::async_runtime::spawn_blocking(move || {
+                nexus_extractor::extract_archive(&archive_clone, &install_clone)
+            });
+
+            let mut ticker = tokio::time::interval(std::time::Duration::from_millis(250));
+            let extract_res = loop {
+                tokio::select! {
+                    res = &mut extract_handle => {
+                        break res.map_err(|e| format!("Extraction task panicked: {e}"))?;
+                    }
+                    _ = ticker.tick() => {
+                        let current_bytes = nexus_extractor::dir_size_bytes(&install_dir);
+                        let pct = if expected_bytes > 0 {
+                            ((current_bytes as f64 / expected_bytes as f64) * 100.0).min(99.0)
+                        } else {
+                            0.0
+                        };
+                        let mb_done = current_bytes as f64 / (1024.0 * 1024.0);
+                        let mb_total = expected_bytes as f64 / (1024.0 * 1024.0);
+                        let msg = if expected_bytes > 0 {
+                            format!("Extrayendo {actual_name}: {pct:.1}% ({mb_done:.1} / {mb_total:.1} MB)")
+                        } else {
+                            format!("Extrayendo {actual_name}: {mb_done:.1} MB")
+                        };
+                        emit_progress(
+                            &app,
+                            DownloadProgress {
+                                task_id: task_id.clone(),
+                                item_id: id.clone(),
+                                title: title.clone(),
+                                stage: "extracting".into(),
+                                progress: pct,
+                                downloaded_bytes: current_bytes,
+                                total_bytes: expected_bytes,
+                                speed_mbps: None,
+                                can_pause: false,
+                                message: msg,
+                            },
+                        );
+                    }
+                }
+            };
+
+            if let Err(err) = extract_res {
+                let actual_size = fs::metadata(&archive_path).map(|m| m.len()).unwrap_or(0);
+                write_log(&format!("mirror {} extract_archive error (archive_bytes={actual_size}): {err}", mirror_idx + 1));
+                let is_eof = err.to_ascii_lowercase().contains("premature eof")
+                    || err.to_ascii_lowercase().contains("unexpected eof");
+                if is_eof {
+                    let _ = fs::remove_file(&archive_path);
+                }
+                let msg = if is_eof {
+                    format!("{err} — El archivo descargado está incompleto o truncado; reintenta la descarga.")
+                } else {
+                    err
+                };
+                if !cancel_flag.load(Ordering::SeqCst) && mirror_idx + 1 < total_mirrors {
+                    emit_progress(
+                        &app,
+                        DownloadProgress {
+                            task_id: task_id.clone(),
+                            item_id: id.clone(),
+                            title: title.clone(),
+                            stage: "downloading".into(),
+                            progress: 0.0,
+                            downloaded_bytes: 0,
+                            total_bytes: 0,
+                            speed_mbps: None,
+                            can_pause: false,
+                            message: format!(
+                                "Archivo dañado en mirror {}/{}, probando siguiente espejo...",
+                                mirror_idx + 1,
+                                total_mirrors
+                            ),
+                        },
+                    );
+                    final_err = Some(msg);
+                    continue;
+                }
+                final_err = Some(msg);
+                break;
+            }
+
+            if settings.delete_archive_after_extract {
+                let _ = fs::remove_file(&archive_path);
+            }
+            final_err = None;
+            break;
+        }
+
+        if let Some(err) = final_err {
+            state.cancellations.lock().unwrap().remove(&task_id);
+            state.pauses.lock().unwrap().remove(&task_id);
+            let stage = if cancel_flag.load(Ordering::SeqCst) {
+                "cancelled"
+            } else {
+                "error"
+            };
+            emit_progress(
+                &app,
+                DownloadProgress {
+                    task_id: task_id.clone(),
+                    item_id: id.clone(),
+                    title: title.clone(),
+                    stage: stage.into(),
+                    progress: 0.0,
+                    downloaded_bytes: 0,
+                    total_bytes: 0,
+                    speed_mbps: None,
+                    can_pause: false,
+                    message: err.clone(),
+                },
+            );
+            return Err(err);
+        }
+    } // end if !installed_via_chunks
 
     let mut item_type = item_type;
     let (exe_path, is_installer, status) = if item_type == "android" {
@@ -1916,6 +2080,7 @@ async fn download_via_webview(
     let cancel_flag_close = Arc::clone(&cancel_flag);
 
     let dest_dir = downloads_dir.join(slug);
+    let _ = fs::remove_dir_all(&dest_dir);
     let _ = fs::create_dir_all(&dest_dir);
     let dest_dir_poll = dest_dir.clone();
     let dest_dir_close = dest_dir.clone();
@@ -2025,8 +2190,6 @@ async fn download_via_webview(
     });
 
     let mut ticker = tokio::time::interval(std::time::Duration::from_millis(300));
-    let mut last_bytes = 0u64;
-    let mut stable_ticks = 0u32;
     let mut dl_clock: Option<std::time::Instant> = None;
 
     loop {
@@ -2061,34 +2224,7 @@ async fn download_via_webview(
                         },
                     );
                 }
-
-                // Fallback if WebView2 completes writing to disk without firing DownloadEvent::Finished.
-                if dl_started_poll.load(Ordering::SeqCst) && bytes > 0 {
-                    let has_temp = fs::read_dir(&dest_dir_poll)
-                        .ok()
-                        .map(|rd| {
-                            rd.flatten().any(|e| {
-                                let n = e.file_name().to_string_lossy().to_ascii_lowercase();
-                                n.ends_with(".crdownload") || n.ends_with(".tmp") || n.ends_with(".part")
-                            })
-                        })
-                        .unwrap_or(false);
-
-                    if !has_temp && bytes == last_bytes {
-                        stable_ticks += 1;
-                        if stable_ticks >= 50 {
-                            if let Some(p) = requested_path_poll.lock().unwrap().clone() {
-                                if p.exists() && File::open(&p).is_ok() {
-                                    let _ = win_for_close.destroy();
-                                    return Ok(p);
-                                }
-                            }
-                        }
-                    } else {
-                        stable_ticks = 0;
-                        last_bytes = bytes;
-                    }
-                }
+                let _ = (&dl_started_poll, &requested_path_poll);
             }
         }
     }
