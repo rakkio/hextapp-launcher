@@ -130,6 +130,19 @@
         "note": "Select the Hextapp ROMs/nds folder inside melonDS."
       }
     },
+    "xenia": {
+      "id": "xenia",
+      "name": "Xenia Canary (Xbox 360)",
+      "description": "Xbox 360 emulator supporting XGD2/XGD3 ISOs, XEX and GOD packages.",
+      "desktop": {
+        "windows": {
+          "downloadUrl": "https://github.com/xenia-canary/xenia-canary-releases/releases/download/02d2cb5/xenia_canary_windows_.zip",
+          "archiveType": "zip",
+          "executableRelPath": "xenia_canary.exe",
+          "launchArgs": ["--fullscreen", "{romPath}"]
+        }
+      }
+    },
     "android-adb": {
       "id": "android-adb",
       "name": "Android Emulator Bridge (ADB)",
@@ -256,6 +269,18 @@
       "retroarchCore": "fbneo_libretro",
       "requiresBios": true,
       "biosFiles": ["neogeo.zip"]
+    },
+    "xbox360": {
+      "name": "Xbox 360",
+      "extensions": [".iso", ".xex"],
+      "emulatorId": "xenia",
+      "requiresBios": false
+    },
+    "xbox-360": {
+      "name": "Xbox 360",
+      "extensions": [".iso", ".xex"],
+      "emulatorId": "xenia",
+      "requiresBios": false
     }
   }
 }
