@@ -273,8 +273,14 @@ export default function LibraryView({ library, onLaunch, onRefresh, onNavigate, 
     setExtractingIso(true);
     try {
       const list = await invokeCmd('extract_isos_in_item', { itemId: pickingFor.id });
-      setCandidates(list);
-      onRefresh();
+      setCandidates(list || []);
+      await onRefresh();
+      if (list && list.length === 1) {
+        onNotify?.(`Configurado automáticamente: ${list[0].name}`, 'success', 4000);
+        setPickingFor(null);
+      } else if (list && list.length > 1) {
+        onNotify?.(`Extraído correctamente. Selecciona el ejecutable principal.`, 'success', 4000);
+      }
     } catch (err) {
       onNotify?.(err?.message || String(err), 'error');
     } finally {
@@ -707,8 +713,26 @@ export default function LibraryView({ library, onLaunch, onRefresh, onNavigate, 
 
       {shieldFor && (
         <div className="modal-backdrop" onClick={() => setShieldFor(null)}>
-          <div className="modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 520 }}>
-            <h3 style={{ marginTop: 0 }}>Aislamiento avanzado — {shieldFor.title}</h3>
+          <div className="modal lib-modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 560 }}>
+            <div className="lib-modal-header">
+              <div className="lib-modal-title-wrap">
+                <Shield size={18} className="lib-modal-icon" />
+                <div>
+                  <h3>Aislamiento y Seguridad — {shieldFor.title}</h3>
+                  <p className="subtitle" style={{ margin: 0, fontSize: 12 }}>
+                    Controla permisos de red, archivos y entorno de ejecución
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="lib-modal-close"
+                aria-label="Cerrar"
+                onClick={() => setShieldFor(null)}
+              >
+                ×
+              </button>
+            </div>
             <div style={{ marginBottom: 12 }}>
               <SecurityBadgeCard item={shieldFor} onNotify={onNotify} />
             </div>
@@ -716,31 +740,34 @@ export default function LibraryView({ library, onLaunch, onRefresh, onNavigate, 
               Protege tus archivos, cuentas y PC de robos y ransomware. No protege contra un exploit del sistema o de los drivers.
             </p>
 
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              <div>
-                <div style={{ fontSize: 12, fontWeight: 700, marginBottom: 6 }}>Backend de ejecución</div>
-                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+              <div className="lib-modal-section">
+                <div className="lib-section-label">Backend de ejecución</div>
+                <div className="lib-option-grid">
                   <button
-                    className={`btn ${policyDraft.backend === 'restricted' ? 'btn-success' : ''}`}
-                    style={{ flex: 1 }}
+                    type="button"
+                    className={`lib-option-card ${policyDraft.backend === 'restricted' ? 'is-selected' : ''}`}
                     onClick={() => setPolicyDraft((p) => ({ ...p, backend: 'restricted' }))}
                   >
-                    Restringido (Recomendado)
+                    <strong>Restringido</strong>
+                    <span>Recomendado · Bloquea carpetas sensibles</span>
                   </button>
                   <button
-                    className={`btn ${policyDraft.backend === 'appcontainer' ? 'btn-success' : ''}`}
-                    style={{ flex: 1 }}
+                    type="button"
+                    className={`lib-option-card ${policyDraft.backend === 'appcontainer' ? 'is-selected' : ''}`}
                     onClick={() => setPolicyDraft((p) => ({ ...p, backend: 'appcontainer' }))}
                   >
-                    AppContainer (Estricto)
+                    <strong>AppContainer</strong>
+                    <span>Estricto · Contenedor aislado</span>
                   </button>
                   {capabilities.vmSupported && (
                     <button
-                      className={`btn ${policyDraft.backend === 'vm' ? 'btn-success' : ''}`}
-                      style={{ flex: 1 }}
+                      type="button"
+                      className={`lib-option-card ${policyDraft.backend === 'vm' ? 'is-selected' : ''}`}
                       onClick={() => setPolicyDraft((p) => ({ ...p, backend: 'vm' }))}
                     >
-                      Windows Sandbox (VM)
+                      <strong>Windows Sandbox</strong>
+                      <span>VM temporal completa</span>
                     </button>
                   )}
                 </div>
@@ -751,22 +778,24 @@ export default function LibraryView({ library, onLaunch, onRefresh, onNavigate, 
                 )}
               </div>
 
-              <div>
-                <div style={{ fontSize: 12, fontWeight: 700, marginBottom: 6 }}>Modo de red</div>
-                <div style={{ display: 'flex', gap: 8 }}>
+              <div className="lib-modal-section">
+                <div className="lib-section-label">Modo de red</div>
+                <div className="lib-option-grid">
                   <button
-                    className={`btn ${policyDraft.mode === 'single' ? 'btn-success' : ''}`}
-                    style={{ flex: 1 }}
+                    type="button"
+                    className={`lib-option-card ${policyDraft.mode === 'single' ? 'is-selected' : ''}`}
                     onClick={() => setPolicyDraft((p) => ({ ...p, mode: 'single' }))}
                   >
-                    Singleplayer (Aislado)
+                    <strong>Singleplayer (Aislado)</strong>
+                    <span>Sin acceso saliente a internet</span>
                   </button>
                   <button
-                    className={`btn ${policyDraft.mode === 'multi' ? 'btn-success' : ''}`}
-                    style={{ flex: 1 }}
+                    type="button"
+                    className={`lib-option-card ${policyDraft.mode === 'multi' ? 'is-selected' : ''}`}
                     onClick={() => setPolicyDraft((p) => ({ ...p, mode: 'multi' }))}
                   >
-                    Multiplayer (Online)
+                    <strong>Multiplayer (Online)</strong>
+                    <span>Permite conexión online del juego</span>
                   </button>
                 </div>
               </div>
@@ -1022,33 +1051,66 @@ export default function LibraryView({ library, onLaunch, onRefresh, onNavigate, 
 
       {pickingFor && (
         <div className="modal-backdrop" onClick={() => setPickingFor(null)}>
-          <div className="modal" onClick={(e) => e.stopPropagation()}>
-            <h3 style={{ marginTop: 0 }}>Select Executable — {pickingFor.title}</h3>
-            <p className="subtitle" style={{ marginBottom: 14 }}>
-              Choose the main game binary or setup installer:
-            </p>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 300, overflowY: 'auto' }}>
+          <div className="modal lib-modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 560 }}>
+            <div className="lib-modal-header">
+              <div className="lib-modal-title-wrap">
+                <FolderCog size={18} className="lib-modal-icon" />
+                <div>
+                  <h3>Configurar Ejecutable — {pickingFor.title}</h3>
+                  <p className="subtitle" style={{ margin: 0, fontSize: 12 }}>
+                    Elige el binario principal, instalador o extrae/detecta la imagen .ISO
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="lib-modal-close"
+                aria-label="Cerrar"
+                onClick={() => setPickingFor(null)}
+              >
+                ×
+              </button>
+            </div>
+
+            <div className="lib-path-pill" title={pickingFor.installPath}>
+              <FolderOpen size={13} />
+              <span>{pickingFor.installPath}</span>
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 320, overflowY: 'auto' }}>
               {candidates.length === 0 ? (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                  <p className="subtitle">No .exe files found in {pickingFor.installPath}</p>
+                <div className="lib-empty-exe-box">
+                  <p style={{ margin: 0, fontSize: 13, fontWeight: 600 }}>
+                    No se encontraron ejecutables (.exe) en esta carpeta
+                  </p>
+                  <p className="subtitle" style={{ margin: 0, fontSize: 12 }}>
+                    Si el juego viene en formato .ISO (Windows setup, portable o Xbox 360), el launcher lo extraerá o enlazará automáticamente al emulador correspondiente.
+                  </p>
                   <button
+                    type="button"
                     className="btn btn-primary"
                     disabled={extractingIso}
                     onClick={extractIso}
                   >
-                    {extractingIso ? 'Extrayendo .iso...' : 'Extraer .iso en esta carpeta'}
+                    <Wrench size={14} />
+                    {extractingIso ? 'Analizando y extrayendo .ISO...' : 'Detectar / Extraer .ISO automáticamente'}
                   </button>
                 </div>
               ) : (
                 candidates.map((c) => (
                   <button
+                    type="button"
                     key={c.path}
-                    className="btn"
-                    style={{ justifyContent: 'space-between' }}
+                    className="lib-exe-row"
                     onClick={() => chooseExe(c)}
                   >
-                    <span>{c.name}</span>
-                    <span className="badge">{c.isInstaller ? 'Installer' : 'Game'}</span>
+                    <div className="lib-exe-info">
+                      <strong>{c.name}</strong>
+                      <span>{c.path}</span>
+                    </div>
+                    <span className={`badge ${c.isInstaller ? 'badge-warn' : 'badge-ok'}`}>
+                      {c.isInstaller ? 'Instalador' : 'Juego'}
+                    </span>
                   </button>
                 ))
               )}

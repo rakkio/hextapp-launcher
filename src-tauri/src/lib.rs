@@ -590,6 +590,53 @@ fn send_android_key(state: State<'_, AppState>, keycode: i32) -> Result<(), Stri
     Ok(())
 }
 
+fn is_xbox360_iso_root(dir: &Path) -> bool {
+    if dir.join("$SystemUpdate").exists() {
+        return true;
+    }
+    if let Ok(rd) = fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                let low = ext.to_ascii_lowercase();
+                if low == "xex" || low == "dvd" {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn link_xbox360_iso(
+    state: &State<'_, AppState>,
+    item_id: &str,
+    iso_path: &Path,
+) -> Vec<ExecutableCandidate> {
+    let iso_str = iso_path.to_string_lossy().to_string();
+    let iso_size = fs::metadata(iso_path).map(|m| m.len()).unwrap_or(0);
+    {
+        let mut lib = state.library.lock().unwrap();
+        if let Some(item) = lib.iter_mut().find(|i| i.id == item_id) {
+            item.item_type = "retro".to_string();
+            item.console_slug = Some("xbox360".to_string());
+            item.executable_path = Some(iso_str.clone());
+            item.is_installer = false;
+            item.status = "installed".to_string();
+            let _ = save_json(&state.data_dir.join("library.json"), &*lib);
+        }
+    }
+    vec![ExecutableCandidate {
+        name: format!(
+            "{} (Xbox 360 · Xenia)",
+            iso_path.file_name().and_then(|n| n.to_str()).unwrap_or("game.iso")
+        ),
+        path: iso_str,
+        is_installer: false,
+        size_bytes: iso_size,
+    }]
+}
+
 #[tauri::command]
 async fn extract_isos_in_item(
     state: State<'_, AppState>,
@@ -607,12 +654,24 @@ async fn extract_isos_in_item(
     let iso_path = detector::find_rom_file(&install_path, &[".iso".to_string()])
         .ok_or_else(|| "No se encontró ningún archivo .iso en la carpeta del juego.".to_string())?;
 
+    // If this folder is already an Xbox 360 XGD2/XEX image, wire it directly to Xenia!
+    if is_xbox360_iso_root(&install_path) {
+        return Ok(link_xbox360_iso(&state, &item_id, &iso_path));
+    }
+
+    let iso_clone = iso_path.clone();
+    let install_clone = install_path.clone();
     let cands = tokio::task::spawn_blocking(move || {
-        nexus_extractor::extract_archive(&iso_path, &install_path)?;
-        Ok::<Vec<ExecutableCandidate>, String>(detector::scan_pc_executables(&install_path))
+        let _ = nexus_extractor::extract_archive(&iso_clone, &install_clone);
+        Ok::<Vec<ExecutableCandidate>, String>(detector::scan_pc_executables(&install_clone))
     })
     .await
     .map_err(|e| format!("ISO extract task error: {e}"))??;
+
+    // If no Windows .exe was found after extraction and it's an Xbox 360 ISO, switch to Xenia!
+    if cands.is_empty() && is_xbox360_iso_root(&install_path) {
+        return Ok(link_xbox360_iso(&state, &item_id, &iso_path));
+    }
 
     // Auto-select the best detected executable (e.g. setup.exe) in library.json so the
     // card immediately switches from "needs_exe_selection" to "Ejecutar Setup" / "Jugar".
