@@ -1,14 +1,22 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Award,
+  Brain,
+  Car,
   ChevronLeft,
   ChevronRight,
+  Clock,
   Compass,
   Cpu,
   Download,
+  Flame,
   Gamepad2,
+  Ghost,
   Heart,
   Info,
+  Layers,
   Monitor,
+  Package,
   Play,
   ShieldCheck,
   SlidersHorizontal,
@@ -16,7 +24,10 @@ import {
   Sparkles,
   Star,
   Swords,
+  TrendingUp,
   Trophy,
+  Users,
+  Wrench,
   X,
 } from 'lucide-react';
 import {
@@ -30,14 +41,46 @@ import { useI18n } from '../lib/i18n.js';
 import SecurityBadgeCard from './SecurityBadgeCard.jsx';
 
 const CATEGORY_TILES = [
-  { id: 'all', label: 'Todos', icon: Gamepad2, platform: null, categorySlug: null },
-  { id: 'pc', label: 'PC Games', icon: Monitor, platform: 'WINDOWS', categorySlug: null },
+  { id: 'all', label: 'Todos', icon: Layers, platform: null, categorySlug: null },
+  { id: 'pc', label: 'PC Games', icon: Gamepad2, platform: 'WINDOWS', categorySlug: null },
+  { id: 'software', label: 'PC Software', icon: Package, platform: 'WINDOWS', categorySlug: 'pc-software' },
   { id: 'retro', label: 'Retro', icon: Cpu, platform: null, categorySlug: 'retro-games' },
   { id: 'android', label: 'Android', icon: Smartphone, platform: 'ANDROID', categorySlug: null },
+  { id: 'ios', label: 'iOS', icon: Monitor, platform: 'IOS', categorySlug: null },
   { id: 'action', label: 'Acción', icon: Swords, platform: null, categorySlug: 'action-pc-games' },
   { id: 'adventure', label: 'Aventura', icon: Compass, platform: null, categorySlug: 'adventure-pc-games' },
   { id: 'sports', label: 'Deportes', icon: Trophy, platform: null, categorySlug: 'sports-pc-games' },
   { id: 'indie', label: 'Indie', icon: Sparkles, platform: null, categorySlug: 'indie-pc-games' },
+];
+
+const PLATFORM_TABS = [
+  { id: 'all', label: 'Todo', icon: Layers },
+  { id: 'pc', label: 'PC Games', icon: Gamepad2 },
+  { id: 'software', label: 'PC Apps', icon: Package },
+  { id: 'android', label: 'Android', icon: Smartphone },
+  { id: 'ios', label: 'iOS', icon: Monitor },
+  { id: 'retro', label: 'Retro', icon: Cpu },
+];
+
+const GENRE_FILTER_PILLS = [
+  { slug: '', label: 'Todos los géneros', icon: Layers },
+  { slug: 'action-pc-games', label: 'Acción', icon: Swords },
+  { slug: 'adventure-pc-games', label: 'Aventura', icon: Compass },
+  { slug: 'rpg-pc-games', label: 'RPG', icon: Sparkles },
+  { slug: 'strategy-pc-games', label: 'Estrategia', icon: Brain },
+  { slug: 'sports-pc-games', label: 'Deportes', icon: Trophy },
+  { slug: 'racing-pc-games', label: 'Carreras', icon: Car },
+  { slug: 'simulation-pc-games', label: 'Simulación', icon: Wrench },
+  { slug: 'horror-pc-games', label: 'Terror', icon: Ghost },
+  { slug: 'indie-pc-games', label: 'Indie', icon: Sparkles },
+  { slug: 'multiplayer-pc-games', label: 'Multijugador', icon: Users },
+];
+
+const SORT_PILLS = [
+  { value: 'POPULARITY', label: 'Popular', icon: Flame },
+  { value: 'NEWEST', label: 'Recientes', icon: Clock },
+  { value: 'DOWNLOADS', label: 'Descargas', icon: TrendingUp },
+  { value: 'RATING', label: 'Valoración', icon: Award },
 ];
 
 function formatCatalogDate(value, locale) {
@@ -67,6 +110,7 @@ export default function CatalogView({
   const [activeTile, setActiveTile] = useState('all');
   const [selectedCategory, setSelectedCategory] = useState('');
   const [sortBy, setSortBy] = useState('POPULARITY');
+  const [onlyVerified, setOnlyVerified] = useState(false);
   const [favorites, setFavorites] = useState(() => new Set());
   const [categories, setCategories] = useState([]);
   const [page, setPage] = useState(1);
@@ -187,6 +231,7 @@ export default function CatalogView({
     setActiveTile('all');
     setSelectedCategory('');
     setSortBy('POPULARITY');
+    setOnlyVerified(false);
     setPage(1);
   };
 
@@ -748,44 +793,59 @@ export default function CatalogView({
               </div>
 
               <div className="explore-controls-right">
-                {categories.length > 0 && (
-                  <select
-                    className="select-pill"
-                    aria-label={t('categoriesLabel')}
-                    value={selectedCategory}
-                    onChange={(e) => {
-                      setSelectedCategory(e.target.value);
-                      setPage(1);
-                    }}
-                  >
-                    <option value="">Todas las categorías</option>
-                    {categories.map((cat) => (
-                      <option key={cat.id} value={cat.slug}>
-                        {cat.name}{cat.metadata?.totalItems ? ` (${cat.metadata.totalItems.toLocaleString(lang)})` : ''}
-                      </option>
-                    ))}
-                  </select>
-                )}
-
-                <div className="explore-selects">
-                  <SlidersHorizontal size={14} aria-hidden="true" />
-                  <select
-                    id="catalog-sort"
-                    className="select-pill"
-                    value={sortBy}
-                    onChange={(e) => {
-                      setSortBy(e.target.value);
-                      setPage(1);
-                    }}
-                  >
-                    <option value="POPULARITY">{t('sortPopular')}</option>
-                    <option value="NEWEST">{t('sortNewest')}</option>
-                    <option value="DOWNLOADS">{t('sortDownloads')}</option>
-                    <option value="RATING">{t('sortRating')}</option>
-                  </select>
+                <div className="explore-sort-pills" role="group" aria-label="Ordenar catálogo">
+                  {SORT_PILLS.map((sp) => {
+                    const SIcon = sp.icon;
+                    return (
+                      <button
+                        key={sp.value}
+                        type="button"
+                        className={`explore-sort-pill ${sortBy === sp.value ? 'active' : ''}`}
+                        onClick={() => {
+                          setSortBy(sp.value);
+                          setPage(1);
+                        }}
+                      >
+                        <SIcon size={13} />
+                        <span>{sp.label}</span>
+                      </button>
+                    );
+                  })}
                 </div>
 
-                {(activeTile !== 'all' || selectedCategory || sortBy !== 'POPULARITY' || searchQuery) && (
+                <button
+                  type="button"
+                  className={`explore-verified-toggle ${onlyVerified ? 'active' : ''}`}
+                  onClick={() => setOnlyVerified((v) => !v)}
+                  title="Mostrar solo lanzamientos verificados con VirusTotal / ClamAV"
+                >
+                  <ShieldCheck size={13} />
+                  <span>Verificados</span>
+                </button>
+
+                {categories.length > 0 && (
+                  <div className="explore-selects">
+                    <SlidersHorizontal size={13} aria-hidden="true" />
+                    <select
+                      className="select-pill"
+                      aria-label={t('categoriesLabel')}
+                      value={selectedCategory}
+                      onChange={(e) => {
+                        setSelectedCategory(e.target.value);
+                        setPage(1);
+                      }}
+                    >
+                      <option value="">Más categorías...</option>
+                      {categories.map((cat) => (
+                        <option key={cat.id} value={cat.slug}>
+                          {cat.name}{cat.metadata?.totalItems ? ` (${cat.metadata.totalItems.toLocaleString(lang)})` : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                {(activeTile !== 'all' || selectedCategory || sortBy !== 'POPULARITY' || onlyVerified || searchQuery) && (
                   <button
                     type="button"
                     className="btn"
@@ -802,23 +862,48 @@ export default function CatalogView({
               </div>
             </div>
 
-            <div className="explore-pills-scroll">
-              {CATEGORY_TILES.map((tile) => {
-                const Icon = tile.icon;
-                const isActive = activeTile === tile.id && !selectedCategory;
+            {/* Row 1: Platform Tabs */}
+            <div className="explore-platform-tabs" role="tablist" aria-label="Plataformas">
+              {PLATFORM_TABS.map((tab) => {
+                const PIcon = tab.icon;
+                const isActive = activeTile === tab.id;
                 return (
                   <button
-                    key={tile.id}
+                    key={tab.id}
                     type="button"
-                    className={`explore-pill-v2 ${isActive ? 'active' : ''}`}
+                    role="tab"
+                    aria-selected={isActive}
+                    className={`explore-platform-tab ${isActive ? 'active' : ''}`}
                     onClick={() => {
-                      setActiveTile(tile.id);
+                      setActiveTile(tab.id);
                       setSelectedCategory('');
                       setPage(1);
                     }}
                   >
-                    <Icon size={13} />
-                    <span>{tile.label}</span>
+                    <PIcon size={14} />
+                    <span>{tab.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Row 2: Genre / Category Icon Pills */}
+            <div className="explore-pills-scroll">
+              {GENRE_FILTER_PILLS.map((gp) => {
+                const GIcon = gp.icon;
+                const isActive = selectedCategory === gp.slug;
+                return (
+                  <button
+                    key={gp.slug || 'all-genres'}
+                    type="button"
+                    className={`explore-pill-v2 ${isActive ? 'active' : ''}`}
+                    onClick={() => {
+                      setSelectedCategory(gp.slug);
+                      setPage(1);
+                    }}
+                  >
+                    <GIcon size={13} />
+                    <span>{gp.label}</span>
                   </button>
                 );
               })}
@@ -857,7 +942,7 @@ export default function CatalogView({
             ))}
           </div>
         </div>
-      ) : error ? null : items.length === 0 ? (
+      ) : error ? null : (onlyVerified ? items.filter((it) => it.securityVerification?.verified) : items).length === 0 ? (
         <div className="explore-empty-state">
           <div className="explore-empty-icon"><Compass size={22} /></div>
           <h2>{t('exploreEmptyTitle')}</h2>
@@ -875,7 +960,7 @@ export default function CatalogView({
       ) : (
         <>
           <div className="games-grid">
-            {items.map((item) => {
+            {(onlyVerified ? items.filter((it) => it.securityVerification?.verified) : items).map((item) => {
               const installed = library.find((l) => l.id === item.id);
               const { itemType, consoleSlug } = inferItemKind(item);
               const isBusy = busyItemId === item.id;

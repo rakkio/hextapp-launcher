@@ -3077,6 +3077,97 @@ button:focus-visible {
   white-space: nowrap;
 }
 
+/* ── Enhanced Explore Filter Toolbar ── */
+.explore-platform-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.explore-platform-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 13px;
+  border-radius: 11px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--text-soft);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.explore-platform-tab:hover {
+  background: var(--panel-hover);
+  color: var(--text);
+}
+
+.explore-platform-tab.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-text);
+}
+
+.explore-sort-pills {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 11px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+}
+
+.explore-sort-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: none;
+  background: transparent;
+  color: var(--text-soft);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.explore-sort-pill:hover {
+  color: var(--text);
+}
+
+.explore-sort-pill.active {
+  background: var(--accent);
+  color: #fff;
+}
+
+.explore-verified-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--text-soft);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.explore-verified-toggle:hover {
+  background: var(--panel-hover);
+}
+
+.explore-verified-toggle.active {
+  background: rgba(16, 185, 129, 0.15);
+  border-color: var(--success);
+  color: #34d399;
+}
+
 /* ── Custom Hextapp Context Menu (replaces default browser right-click) ── */
 .hext-ctx-menu {
   position: fixed;
