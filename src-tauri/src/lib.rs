@@ -1419,6 +1419,23 @@ async fn download_and_install_item(
     };
     write_log(&format!("start install id={id} url={download_url}"));
 
+    // Emit immediate feedback so DownloadsView updates in <50ms instead of waiting on manifest fetch
+    emit_progress(
+        &app,
+        DownloadProgress {
+            task_id: task_id.clone(),
+            item_id: id.clone(),
+            title: title.clone(),
+            stage: "downloading".into(),
+            progress: 1.0,
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            speed_mbps: None,
+            can_pause: false,
+            message: "Conectando y preparando descarga...".into(),
+        },
+    );
+
     // 1. Prefer chunked/parts manifest when available on api.hextapp.com
     let mut installed_via_chunks = false;
     if let Ok(raw_manifest) = manifest_verifier::fetch_remote_manifest(

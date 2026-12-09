@@ -113,7 +113,7 @@ export default function SecurityBadgeCard({ item, apiBase = DEFAULT_API_BASE, on
 
   if (loading && !badge && !gqlSec) {
     return (
-      <div className="rounded-xl border border-white/10 bg-white/5 p-3 text-xs text-slate-400">
+      <div className="detail-panel sec-card sec-card-loading">
         Cargando reporte de seguridad (ClamAV · YARA · VirusTotal · Sandbox)...
       </div>
     );
@@ -127,15 +127,15 @@ export default function SecurityBadgeCard({ item, apiBase = DEFAULT_API_BASE, on
     (gqlSec?.verified && Number(gqlSec?.malicious || 0) > 0 && Number(gqlSec?.realMalwareHits || 0) === 0);
 
   return (
-    <div className="rounded-xl border border-white/10 bg-slate-900/70 p-3.5 text-xs space-y-2.5">
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2 font-semibold">
+    <section className="detail-panel sec-card">
+      <div className="sec-header">
+        <div className={`sec-title ${isBlocked ? 'is-blocked' : isCrackFp ? 'is-warn' : 'is-ok'}`}>
           {isBlocked ? (
-            <ShieldAlert className="w-4 h-4 text-red-400" />
+            <ShieldAlert size={16} />
           ) : (
-            <ShieldCheck className={`w-4 h-4 ${isCrackFp ? 'text-amber-400' : 'text-emerald-400'}`} />
+            <ShieldCheck size={16} />
           )}
-          <span className={isBlocked ? 'text-red-300' : isCrackFp ? 'text-amber-200' : 'text-emerald-300'}>
+          <span>
             {isBlocked
               ? 'Bloqueado por Seguridad'
               : isCrackFp
@@ -150,121 +150,118 @@ export default function SecurityBadgeCard({ item, apiBase = DEFAULT_API_BASE, on
             href={vtUrl}
             target="_blank"
             rel="noreferrer"
-            className="inline-flex items-center gap-1 text-sky-400 hover:text-sky-300 underline"
+            className="sec-vt-link"
           >
-            VirusTotal <ExternalLink className="w-3 h-3" />
+            VirusTotal <ExternalLink size={12} />
           </a>
         )}
       </div>
 
       {gqlSec?.verified && (
-        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-300">
+        <div className="sec-chips">
           {scannerLabel && (
-            <span className="rounded bg-emerald-500/15 text-emerald-300 px-2 py-0.5 font-medium">
-              {scannerLabel}
-            </span>
+            <span className="badge badge-ok">{scannerLabel}</span>
           )}
           {scannedFile && (
-            <span className="rounded bg-white/5 px-2 py-0.5 font-mono text-slate-300 truncate max-w-[200px]" title={scannedFile}>
+            <span className="mini-chip sec-mono" title={scannedFile}>
               {scannedFile}
             </span>
           )}
-          <span className="rounded bg-white/5 px-2 py-0.5">
-            Malware real: <strong className="text-emerald-300">{gqlSec.realMalwareHits ?? 0}</strong>
+          <span className="mini-chip">
+            Malware real: <strong>{gqlSec.realMalwareHits ?? 0}</strong>
           </span>
         </div>
       )}
 
-      {badge?.summary && <p className="text-slate-300 leading-relaxed">{badge.summary}</p>}
+      {badge?.summary && <p className="sec-summary">{badge.summary}</p>}
 
       {badge?.checks && (
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-[11px]">
-          <div className="rounded bg-white/5 px-2 py-1">
-            <span className="text-slate-400">ClamAV: </span>
-            <strong className="text-slate-100">{badge.checks.clamav}</strong>
+        <div className="sec-checks-grid">
+          <div className="sec-check-box">
+            <span>ClamAV</span>
+            <strong>{badge.checks.clamav}</strong>
           </div>
-          <div className="rounded bg-white/5 px-2 py-1">
-            <span className="text-slate-400">YARA: </span>
-            <strong className="text-slate-100">{badge.checks.yara}</strong>
+          <div className="sec-check-box">
+            <span>YARA</span>
+            <strong>{badge.checks.yara}</strong>
           </div>
-          <div className="rounded bg-white/5 px-2 py-1">
-            <span className="text-slate-400">VT Tier-1: </span>
-            <strong className="text-slate-100">
+          <div className="sec-check-box">
+            <span>VT Tier-1</span>
+            <strong>
               {badge.checks.virustotal?.real_malware_hits ?? 0}
               {badge.checks.virustotal?.total_engines ? `/${badge.checks.virustotal.total_engines}` : ''}
             </strong>
           </div>
-          <div className="rounded bg-white/5 px-2 py-1">
-            <span className="text-slate-400">Sandbox: </span>
-            <strong className="text-slate-100">{badge.checks.dynamic_sandbox}</strong>
+          <div className="sec-check-box">
+            <span>Sandbox</span>
+            <strong>{badge.checks.dynamic_sandbox}</strong>
           </div>
         </div>
       )}
 
       {sha && (
-        <div className="flex items-center justify-between gap-2 rounded bg-black/30 px-2.5 py-1.5 font-mono text-[11px] text-slate-300">
-          <span className="truncate">SHA-256: {sha}</span>
+        <div className="sec-hash-row">
+          <span className="sec-hash-text" title={`SHA-256: ${sha}`}>SHA-256: {sha}</span>
           <button
             type="button"
             onClick={copyHash}
-            className="shrink-0 inline-flex items-center gap-1 text-sky-400 hover:text-sky-300"
+            className="sec-copy-btn"
           >
-            {copied ? <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+            {copied ? <CheckCircle2 size={13} /> : <Copy size={13} />}
             {copied ? 'Copiado' : 'Copiar'}
           </button>
         </div>
       )}
 
       {installDir && (
-        <div className="flex flex-wrap items-center gap-2 pt-1">
+        <div className="sec-actions">
           <button
             type="button"
             disabled={verifying}
             onClick={runIntegrityVerify}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600/80 hover:bg-sky-500 px-2.5 py-1.5 font-medium text-white disabled:opacity-50"
+            className="btn btn-primary"
+            style={{ padding: '7px 12px', fontSize: 12 }}
           >
-            <Wrench className="w-3.5 h-3.5" />
+            <Wrench size={13} />
             {verifying ? 'Verificando SHA-256...' : 'Verificar / Reparar archivos'}
           </button>
           <button
             type="button"
             onClick={triggerSelfHeal}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-white/10 hover:bg-white/20 px-2.5 py-1.5 text-slate-200"
+            className="btn btn-ghost"
+            style={{ padding: '7px 12px', fontSize: 12 }}
           >
-            <RefreshCw className="w-3.5 h-3.5" />
-            Reportar mirror caído (P2P Heal)
+            <RefreshCw size={13} />
+            Reportar mirror caído
           </button>
         </div>
       )}
 
       {verifyRes && (
-        <div
-          className={`rounded-lg p-2 text-[11px] ${
-            verifyRes.ok ? 'bg-emerald-500/15 text-emerald-200' : 'bg-amber-500/15 text-amber-200'
-          }`}
-        >
+        <div className={`sec-verify-result ${verifyRes.ok ? 'is-ok' : 'is-warn'}`}>
           {verifyRes.ok ? (
             <span>
               ✔ Todos los archivos verificados ({verifyRes.verifiedFiles}/{verifyRes.totalFiles}).
             </span>
           ) : (
-            <div className="space-y-1">
+            <div className="sec-verify-repair">
               <div>
                 ⚠ Faltantes: {verifyRes.missingFiles.length} · Corruptos: {verifyRes.corruptedFiles.length} (
                 {(verifyRes.bytesToRepair / (1024 * 1024)).toFixed(1)} MB por reparar)
               </div>
-              <div className="flex flex-wrap items-center gap-2 pt-1">
+              <div className="sec-actions">
                 <button
                   type="button"
                   disabled={repairing}
                   onClick={runRepairNow}
-                  className="inline-flex items-center gap-1 rounded bg-emerald-600 hover:bg-emerald-500 px-2 py-1 text-white font-medium disabled:opacity-50"
+                  className="btn btn-success"
+                  style={{ padding: '6px 11px', fontSize: 11.5 }}
                 >
-                  <Wrench className="w-3 h-3" />
+                  <Wrench size={12} />
                   {repairing ? 'Descargando y reparando...' : 'Reparar ahora (Chunks)'}
                 </button>
                 {verifyRes.p2pMagnet && (
-                  <a href={verifyRes.p2pMagnet} className="underline text-sky-300">
+                  <a href={verifyRes.p2pMagnet} className="sec-vt-link">
                     Abrir fallback P2P (Magnet)
                   </a>
                 )}
@@ -273,6 +270,6 @@ export default function SecurityBadgeCard({ item, apiBase = DEFAULT_API_BASE, on
           )}
         </div>
       )}
-    </div>
+    </section>
   );
 }

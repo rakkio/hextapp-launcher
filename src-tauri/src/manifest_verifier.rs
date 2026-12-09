@@ -218,11 +218,31 @@ pub async fn fetch_remote_manifest(
     slug: String,
 ) -> Result<serde_json::Value, String> {
     let base = api_base.trim_end_matches('/');
-    let url = format!("{}/api/manifests/{}", base, slug.trim());
+    let trimmed_slug = slug.trim();
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(12))
+        .connect_timeout(std::time::Duration::from_secs(3))
+        .timeout(std::time::Duration::from_secs(5))
         .build()
         .map_err(|e| e.to_string())?;
+
+    // Try fast Edge manifest cache first when targeting api.hextapp.com
+    if base.contains("api.hextapp.com") {
+        let edge_url = format!("http://23.239.114.233/api/manifests/{}", trimmed_slug);
+        if let Ok(resp) = client
+            .get(&edge_url)
+            .timeout(std::time::Duration::from_secs(3))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(json) = resp.json::<serde_json::Value>().await {
+                    return Ok(json);
+                }
+            }
+        }
+    }
+
+    let url = format!("{}/api/manifests/{}", base, trimmed_slug);
     let resp = client.get(&url).send().await.map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
         return Err(format!("Manifest HTTP {}", resp.status()));
