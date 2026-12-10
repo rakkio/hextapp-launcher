@@ -1539,6 +1539,15 @@ async fn download_and_install_item(
                     } else {
                         5.0
                     };
+                    let msg = if total_bytes > 0 {
+                        format!(
+                            "Descargando parte {part_idx}/{total_parts}: {pct:.1}% ({:.1} / {:.1} MB)",
+                            done_bytes as f64 / (1024.0 * 1024.0),
+                            total_bytes as f64 / (1024.0 * 1024.0),
+                        )
+                    } else {
+                        format!("Descargando parte {part_idx}/{total_parts}...")
+                    };
                     emit_progress(
                         &app_cb,
                         DownloadProgress {
@@ -1551,9 +1560,7 @@ async fn download_and_install_item(
                             total_bytes,
                             speed_mbps: None,
                             can_pause: false,
-                            message: format!(
-                                "Descargando parte {part_idx}/{total_parts}..."
-                            ),
+                            message: msg,
                         },
                     );
                 });

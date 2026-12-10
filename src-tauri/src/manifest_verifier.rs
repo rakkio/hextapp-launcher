@@ -475,6 +475,7 @@ async fn download_url_to_file(
     url: &str,
     dest: &Path,
     gofile_token: Option<&str>,
+    byte_cb: Option<&(dyn Fn(u64) + Send + Sync)>,
 ) -> Result<(), String> {
     use futures_util::StreamExt;
     use std::io::Write;
@@ -522,16 +523,28 @@ async fn download_url_to_file(
         let mut file = File::create(dest).map_err(|e| format!("Create file error: {}", e))?;
         let mut stream = resp.bytes_stream();
         let mut stream_err = None;
+        let mut part_done: u64 = 0;
+        let mut last_tick = std::time::Instant::now();
         while let Some(chunk_res) = stream.next().await {
             match chunk_res {
                 Ok(bytes) => {
                     file.write_all(&bytes).map_err(|e| format!("Write error: {}", e))?;
+                    part_done = part_done.saturating_add(bytes.len() as u64);
+                    if let Some(cb) = byte_cb {
+                        if last_tick.elapsed() >= std::time::Duration::from_millis(300) {
+                            cb(part_done);
+                            last_tick = std::time::Instant::now();
+                        }
+                    }
                 }
                 Err(e) => {
                     stream_err = Some(format!("Stream read error: {}", e));
                     break;
                 }
             }
+        }
+        if let Some(cb) = byte_cb {
+            cb(part_done);
         }
         if let Some(err) = stream_err {
             last_err = err;
@@ -621,7 +634,8 @@ async fn download_chunks_and_extract(
     std::fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
 
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(300))
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .read_timeout(std::time::Duration::from_secs(45))
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -667,6 +681,17 @@ async fn download_chunks_and_extract(
 
         for u_val in urls {
             let Some(mirror_url) = u_val.as_str() else { continue };
+            let part_cb_storage = on_progress.as_ref().map(|cb| {
+                let cb = cb.clone();
+                let part_num = idx + 1;
+                let base_done = downloaded_bytes_sum;
+                let tot = total_expected_bytes;
+                move |part_bytes: u64| {
+                    cb(part_num, total_chunks, base_done.saturating_add(part_bytes), tot);
+                }
+            });
+            let part_cb_ref: Option<&(dyn Fn(u64) + Send + Sync)> =
+                part_cb_storage.as_ref().map(|f| f as &(dyn Fn(u64) + Send + Sync));
             let dl_res = if mirror_url.contains("gofile.io/d/") {
                 if idx > 0 && idx % 15 == 0 {
                     gofile_token = None; // Proactive guest token rotation
@@ -675,11 +700,13 @@ async fn download_chunks_and_extract(
                     tokio::time::sleep(std::time::Duration::from_millis(250 + jitter_ms(300))).await;
                 }
                 match resolve_gofile_direct_url(&client, mirror_url, &mut gofile_token).await {
-                    Ok(direct) => download_url_to_file(&client, &direct, &chunk_file, gofile_token.as_deref()).await,
+                    Ok(direct) => {
+                        download_url_to_file(&client, &direct, &chunk_file, gofile_token.as_deref(), part_cb_ref).await
+                    }
                     Err(e) => Err(e),
                 }
             } else {
-                download_url_to_file(&client, mirror_url, &chunk_file, None).await
+                download_url_to_file(&client, mirror_url, &chunk_file, None, part_cb_ref).await
             };
 
             match dl_res {
