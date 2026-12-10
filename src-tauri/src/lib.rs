@@ -1588,7 +1588,158 @@ async fn download_and_install_item(
                     ));
                 }
                 Err(err) => {
-                    write_log(&format!("chunked install failed, falling back to single mirror: {err}"));
+                    write_log(&format!("chunked install failed, attempting WebView/HTTP chunk fallback: {err}"));
+                    if let Some(chunks_arr) = manifest_obj.get("chunks").and_then(|c| c.as_array()) {
+                        let mut sorted_chunks = chunks_arr.clone();
+                        sorted_chunks.sort_by_key(|c| c.get("i").and_then(|v| v.as_u64()).unwrap_or(0));
+                        let total_parts = sorted_chunks.len();
+                        let archive_name = manifest_obj
+                            .get("archive")
+                            .and_then(|a| a.get("name"))
+                            .and_then(|n| n.as_str())
+                            .unwrap_or("package.nxs6")
+                            .to_string();
+                        let chunk_stage_dir = downloads_dir.join(&slug);
+                        let _ = fs::create_dir_all(&chunk_stage_dir);
+                        let mut part_files: Vec<PathBuf> = Vec::with_capacity(total_parts);
+                        let mut fallback_ok = true;
+
+                        for (idx, ch) in sorted_chunks.iter().enumerate() {
+                            if cancel_flag.load(Ordering::SeqCst) {
+                                fallback_ok = false;
+                                break;
+                            }
+                            let exp_size = ch.get("s").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let expected_part_path = if total_parts > 1 {
+                                chunk_stage_dir.join(format!("{archive_name}.{:03}", idx + 1))
+                            } else {
+                                chunk_stage_dir.join(&archive_name)
+                            };
+                            if expected_part_path.exists()
+                                && exp_size > 0
+                                && fs::metadata(&expected_part_path).map(|m| m.len()).unwrap_or(0) == exp_size
+                            {
+                                write_log(&format!("reusing verified part {}/{}: {}", idx + 1, total_parts, expected_part_path.display()));
+                                part_files.push(expected_part_path);
+                                continue;
+                            }
+                            let urls = ch.get("u").and_then(|u| u.as_array()).cloned().unwrap_or_default();
+                            let mut part_dl: Option<PathBuf> = None;
+                            for u_val in urls {
+                                let Some(u_str) = u_val.as_str() else { continue };
+                                let low = u_str.to_ascii_lowercase();
+                                let res = if low.contains("gofile.io/d/") || low.contains("mediafire.com/") {
+                                    download_via_webview(
+                                        &app,
+                                        &task_id,
+                                        &id,
+                                        &title,
+                                        &slug,
+                                        u_str,
+                                        &downloads_dir,
+                                        Arc::clone(&cancel_flag),
+                                    )
+                                    .await
+                                } else {
+                                    download_file(
+                                        &app,
+                                        &task_id,
+                                        &id,
+                                        &title,
+                                        u_str,
+                                        &expected_part_path,
+                                        Arc::clone(&cancel_flag),
+                                        Arc::clone(&pause_flag),
+                                    )
+                                    .await
+                                    .map(|()| expected_part_path.clone())
+                                };
+                                match res {
+                                    Ok(mut downloaded_p) => {
+                                        if downloaded_p != expected_part_path && expected_part_path.extension().is_some() {
+                                            if fs::rename(&downloaded_p, &expected_part_path).is_ok() {
+                                                downloaded_p = expected_part_path.clone();
+                                            }
+                                        }
+                                        part_dl = Some(downloaded_p);
+                                        break;
+                                    }
+                                    Err(e) => {
+                                        write_log(&format!("chunk {}/{} fallback mirror failed ({u_str}): {e}", idx + 1, total_parts));
+                                    }
+                                }
+                            }
+                            if let Some(p) = part_dl {
+                                part_files.push(p);
+                            } else {
+                                fallback_ok = false;
+                                break;
+                            }
+                        }
+
+                        if fallback_ok && !part_files.is_empty() {
+                            let first_part = part_files[0].clone();
+                            let first_lower = first_part.to_string_lossy().to_ascii_lowercase();
+                            let mut temp_combined: Option<PathBuf> = None;
+                            let extract_target = if total_parts == 1
+                                || first_lower.ends_with(".nxs6.001")
+                                || first_lower.ends_with(".nxar.001")
+                            {
+                                first_part.clone()
+                            } else {
+                                let combined_path = chunk_stage_dir.join(&archive_name);
+                                let parts_clone = part_files.clone();
+                                let comb_clone = combined_path.clone();
+                                if tokio::task::spawn_blocking(move || -> Result<(), String> {
+                                    use std::io::{Read, Write};
+                                    let mut out = fs::File::create(&comb_clone)
+                                        .map_err(|e| format!("Create combined failed: {e}"))?;
+                                    let mut buf = vec![0u8; 1024 * 1024];
+                                    for pf in &parts_clone {
+                                        let mut f = fs::File::open(pf)
+                                            .map_err(|e| format!("Open part failed: {e}"))?;
+                                        loop {
+                                            let n = f.read(&mut buf).map_err(|e| format!("Read part failed: {e}"))?;
+                                            if n == 0 {
+                                                break;
+                                            }
+                                            out.write_all(&buf[..n]).map_err(|e| format!("Write combined failed: {e}"))?;
+                                        }
+                                    }
+                                    Ok(())
+                                })
+                                .await
+                                .map_err(|e| format!("Combine panic: {e}"))
+                                .and_then(|r| r)
+                                .is_ok()
+                                {
+                                    temp_combined = Some(combined_path.clone());
+                                    combined_path
+                                } else {
+                                    first_part.clone()
+                                }
+                            };
+
+                            let target_clone = extract_target.clone();
+                            let install_clone = install_dir.clone();
+                            if let Ok(Ok(_)) = tokio::task::spawn_blocking(move || {
+                                nexus_extractor::extract_archive(&target_clone, &install_clone)
+                            })
+                            .await
+                            {
+                                installed_via_chunks = true;
+                                write_log(&format!("WebView/HTTP chunk fallback extracted {total_parts} parts OK"));
+                            }
+                            if let Some(ref tc) = temp_combined {
+                                let _ = fs::remove_file(tc);
+                            }
+                            if installed_via_chunks && settings.delete_archive_after_extract {
+                                for pf in &part_files {
+                                    let _ = fs::remove_file(pf);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
