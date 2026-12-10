@@ -117,9 +117,7 @@ pub fn extract_archive(archive_path: &Path, output_dir: &Path) -> Result<Vec<Pat
         "nx6r" => nexus_compress::nx6r::unpack_nx6r(archive_path, output_dir)
             .map_err(|e| format!("NX6R extraction failed: {e}")),
         "nxar" => {
-            let bytes = fs::read(archive_path)
-                .map_err(|e| format!("Failed to read NXAR archive: {e}"))?;
-            let res = nexus_compress::nxar::decompress_directory(&bytes, output_dir)
+            let res = nexus_compress::nxar::decompress_directory_from_path(archive_path, output_dir)
                 .map_err(|e| format!("NXAR extraction failed: {e}"))?;
             Ok(res
                 .entries
