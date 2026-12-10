@@ -289,21 +289,93 @@ pub async fn report_dead_http_mirror(api_base: String, slug: String) -> Result<b
     Ok(resp.status().is_success())
 }
 
-async fn ensure_gofile_guest_token(client: &reqwest::Client) -> Result<String, String> {
-    let resp = client
-        .post("https://api.gofile.io/accounts")
-        .send()
-        .await
-        .map_err(|e| format!("GoFile guest auth error: {}", e))?;
-    let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-    json.get("data")
-        .and_then(|d| d.get("token"))
-        .and_then(|t| t.as_str())
-        .map(|s| s.to_string())
-        .ok_or_else(|| "GoFile guest token missing".to_string())
+static GOFILE_WT_CACHE: std::sync::OnceLock<tokio::sync::Mutex<Option<(String, std::time::Instant)>>> =
+    std::sync::OnceLock::new();
+
+fn jitter_ms(max_ms: u64) -> u64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(137);
+    if max_ms == 0 {
+        0
+    } else {
+        nanos % max_ms
+    }
 }
 
-async fn resolve_gofile_direct_url(
+async fn get_gofile_website_token(client: &reqwest::Client) -> String {
+    let lock = GOFILE_WT_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
+    let mut guard = lock.lock().await;
+    if let Some((ref wt, ts)) = *guard {
+        if ts.elapsed() < std::time::Duration::from_secs(600) {
+            return wt.clone();
+        }
+    }
+    let mut detected = "4fd6sg89d7s6".to_string();
+    if let Ok(resp) = client
+        .get("https://gofile.io/dist/js/global.js")
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+        .timeout(std::time::Duration::from_secs(6))
+        .send()
+        .await
+    {
+        if let Ok(body) = resp.text().await {
+            if let Some(pos) = body.find("appdata.wt") {
+                let slice = &body[pos..body.len().min(pos + 80)];
+                if let Some(q1) = slice.find('"') {
+                    let rest = &slice[q1 + 1..];
+                    if let Some(q2) = rest.find('"') {
+                        let cand = rest[..q2].trim();
+                        if cand.len() >= 8 && cand.len() <= 32 {
+                            detected = cand.to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    *guard = Some((detected.clone(), std::time::Instant::now()));
+    detected
+}
+
+async fn ensure_gofile_guest_token(client: &reqwest::Client) -> Result<String, String> {
+    let mut last_err = String::from("GoFile guest auth failed");
+    for attempt in 0..3u32 {
+        if attempt > 0 {
+            let wait_ms = (1200u64 << attempt) + jitter_ms(600);
+            tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+        }
+        match client
+            .post("https://api.gofile.io/accounts")
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                if resp.status().as_u16() == 429 {
+                    last_err = "GoFile guest auth rate limited (429)".to_string();
+                    continue;
+                }
+                if let Ok(json) = resp.json::<serde_json::Value>().await {
+                    if let Some(tok) = json
+                        .get("data")
+                        .and_then(|d| d.get("token"))
+                        .and_then(|t| t.as_str())
+                    {
+                        return Ok(tok.to_string());
+                    }
+                }
+            }
+            Err(e) => {
+                last_err = format!("GoFile guest auth error: {}", e);
+            }
+        }
+    }
+    Err(last_err)
+}
+
+pub async fn resolve_gofile_direct_url(
     client: &reqwest::Client,
     gofile_url: &str,
     cached_token: &mut Option<String>,
@@ -315,44 +387,87 @@ async fn resolve_gofile_direct_url(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| format!("Invalid GoFile URL: {}", gofile_url))?;
 
-    if cached_token.is_none() {
-        *cached_token = Some(ensure_gofile_guest_token(client).await?);
-    }
-    let token = cached_token.as_deref().unwrap_or("");
-    let api_url = format!("https://api.gofile.io/contents/{}", code);
-    let resp = client
-        .get(&api_url)
-        .header("Authorization", format!("Bearer {}", token))
-        .header("X-Website-Token", "4fd6sg89d7s6")
-        .send()
-        .await
-        .map_err(|e| format!("GoFile API request failed: {}", e))?;
+    let wt = get_gofile_website_token(client).await;
+    let api_url = format!("https://api.gofile.io/contents/{}?wt={}", code, wt);
+    let mut last_err = String::from("GoFile API error");
 
-    if resp.status().as_u16() == 404 {
-        return Err("GOFILE_DEAD: 404 Not Found".to_string());
-    }
-    let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-    if json.get("status").and_then(|s| s.as_str()) != Some("ok") {
-        return Err(format!(
-            "GOFILE_DEAD: {}",
-            json.get("status").and_then(|s| s.as_str()).unwrap_or("error")
-        ));
-    }
+    for attempt in 0..4u32 {
+        if attempt > 0 {
+            let wait_ms = (1500u64 << (attempt - 1)) + jitter_ms(750);
+            tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+        }
+        if cached_token.is_none() {
+            *cached_token = Some(ensure_gofile_guest_token(client).await?);
+        }
+        let token = cached_token.as_deref().unwrap_or("");
+        let resp = match client
+            .get(&api_url)
+            .header("Authorization", format!("Bearer {}", token))
+            .header("X-Website-Token", &wt)
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+            .header("Referer", "https://gofile.io/")
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = format!("GoFile API request failed: {}", e);
+                continue;
+            }
+        };
 
-    let children = json
-        .get("data")
-        .and_then(|d| d.get("children"))
-        .and_then(|c| c.as_object())
-        .ok_or_else(|| "GOFILE_DEAD: empty folder".to_string())?;
+        let status_code = resp.status().as_u16();
+        if status_code == 404 {
+            return Err("GOFILE_DEAD: 404 Not Found".to_string());
+        }
+        if status_code == 429 || status_code == 403 || status_code == 401 || status_code >= 500 {
+            let retry_after = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            *cached_token = None;
+            if retry_after > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(retry_after.min(20))).await;
+            }
+            last_err = format!("GoFile rate limit / HTTP {}", status_code);
+            continue;
+        }
 
-    for (_id, entry) in children {
-        if let Some(link) = entry.get("link").and_then(|l| l.as_str()) {
-            if !link.is_empty() {
-                return Ok(link.to_string());
+        let json: serde_json::Value = match resp.json().await {
+            Ok(j) => j,
+            Err(e) => {
+                last_err = e.to_string();
+                continue;
+            }
+        };
+        let api_status = json.get("status").and_then(|s| s.as_str()).unwrap_or("error");
+        if api_status != "ok" {
+            if api_status.contains("rateLimit") || api_status.contains("notAuth") || api_status.contains("token") {
+                *cached_token = None;
+                last_err = format!("GoFile API {}", api_status);
+                continue;
+            }
+            return Err(format!("GOFILE_DEAD: {}", api_status));
+        }
+
+        let children = json
+            .get("data")
+            .and_then(|d| d.get("children"))
+            .and_then(|c| c.as_object())
+            .ok_or_else(|| "GOFILE_DEAD: empty folder".to_string())?;
+
+        for (_id, entry) in children {
+            if let Some(link) = entry.get("link").and_then(|l| l.as_str()) {
+                if !link.is_empty() {
+                    return Ok(link.to_string());
+                }
             }
         }
+        return Err("GOFILE_DEAD: no downloadable file in folder".to_string());
     }
-    Err("GOFILE_DEAD: no downloadable file in folder".to_string())
+    Err(last_err)
 }
 
 async fn download_url_to_file(
@@ -364,22 +479,67 @@ async fn download_url_to_file(
     use futures_util::StreamExt;
     use std::io::Write;
 
-    let mut req = client.get(url);
-    if let Some(tok) = gofile_token {
-        req = req.header("Cookie", format!("accountToken={}", tok));
-    }
-    let resp = req.send().await.map_err(|e| format!("Download error: {}", e))?;
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {} downloading {}", resp.status(), url));
-    }
+    let mut last_err = String::from("Download failed");
+    for attempt in 0..4u32 {
+        if attempt > 0 {
+            let wait_ms = (2000u64 << (attempt - 1)) + jitter_ms(900);
+            tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+        }
+        let mut req = client
+            .get(url)
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
+        if let Some(tok) = gofile_token {
+            req = req
+                .header("Cookie", format!("accountToken={}", tok))
+                .header("Referer", "https://gofile.io/");
+        }
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = format!("Download error: {}", e);
+                continue;
+            }
+        };
+        let status = resp.status();
+        let code = status.as_u16();
+        if code == 429 || code == 503 || code == 502 {
+            let retry_after = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            if retry_after > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(retry_after.min(25))).await;
+            }
+            last_err = format!("HTTP {} downloading {}", status, url);
+            continue;
+        }
+        if !status.is_success() {
+            return Err(format!("HTTP {} downloading {}", status, url));
+        }
 
-    let mut file = File::create(dest).map_err(|e| format!("Create file error: {}", e))?;
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk_res) = stream.next().await {
-        let bytes = chunk_res.map_err(|e| format!("Stream read error: {}", e))?;
-        file.write_all(&bytes).map_err(|e| format!("Write error: {}", e))?;
+        let mut file = File::create(dest).map_err(|e| format!("Create file error: {}", e))?;
+        let mut stream = resp.bytes_stream();
+        let mut stream_err = None;
+        while let Some(chunk_res) = stream.next().await {
+            match chunk_res {
+                Ok(bytes) => {
+                    file.write_all(&bytes).map_err(|e| format!("Write error: {}", e))?;
+                }
+                Err(e) => {
+                    stream_err = Some(format!("Stream read error: {}", e));
+                    break;
+                }
+            }
+        }
+        if let Some(err) = stream_err {
+            last_err = err;
+            continue;
+        }
+        return Ok(());
     }
-    Ok(())
+    Err(last_err)
 }
 
 fn copy_dir_filtered(
@@ -508,6 +668,12 @@ async fn download_chunks_and_extract(
         for u_val in urls {
             let Some(mirror_url) = u_val.as_str() else { continue };
             let dl_res = if mirror_url.contains("gofile.io/d/") {
+                if idx > 0 && idx % 15 == 0 {
+                    gofile_token = None; // Proactive guest token rotation
+                }
+                if idx > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(250 + jitter_ms(300))).await;
+                }
                 match resolve_gofile_direct_url(&client, mirror_url, &mut gofile_token).await {
                     Ok(direct) => download_url_to_file(&client, &direct, &chunk_file, gofile_token.as_deref()).await,
                     Err(e) => Err(e),

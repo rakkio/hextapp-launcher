@@ -1636,6 +1636,11 @@ async fn download_and_install_item(
             ));
             let mut part_files: Vec<PathBuf> = Vec::with_capacity(total_parts);
             let mut mp_err: Option<String> = None;
+            let gofile_client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(30))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new());
+            let mut gofile_token: Option<String> = None;
 
             for (idx, (part_num, part_mirrors)) in part_groups.iter().enumerate() {
                 if cancel_flag.load(Ordering::SeqCst) {
@@ -1691,6 +1696,20 @@ async fn download_and_install_item(
                                         resolved_direct_m = Some(u.to_string());
                                     }
                                 }
+                            }
+                        }
+                        if resolved_direct_m.is_none() {
+                            if idx > 0 && idx % 15 == 0 {
+                                gofile_token = None;
+                            }
+                            if let Ok(direct) = manifest_verifier::resolve_gofile_direct_url(
+                                &gofile_client,
+                                active_url,
+                                &mut gofile_token,
+                            )
+                            .await
+                            {
+                                resolved_direct_m = Some(direct);
                             }
                         }
                     }
@@ -2575,11 +2594,39 @@ async fn download_file(
     pause_flag: Arc<AtomicBool>,
 ) -> Result<(), String> {
     let client = reqwest::Client::new();
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("Download request failed: {e}"))?;
+    let mut resp_opt = None;
+    for attempt in 0..4u32 {
+        if attempt > 0 {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos() as u64)
+                .unwrap_or(137);
+            let wait_ms = (2000u64 << (attempt - 1)) + (nanos % 900);
+            tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+        }
+        let r = client
+            .get(url)
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+            .send()
+            .await
+            .map_err(|e| format!("Download request failed: {e}"))?;
+        let code = r.status().as_u16();
+        if (code == 429 || code == 503 || code == 502) && attempt < 3 {
+            let retry_after = r
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            if retry_after > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(retry_after.min(25))).await;
+            }
+            continue;
+        }
+        resp_opt = Some(r);
+        break;
+    }
+    let resp = resp_opt.ok_or_else(|| format!("HTTP 429 rate limited downloading {url}"))?;
 
     if !resp.status().is_success() {
         return Err(format!("HTTP error {} downloading {url}", resp.status()));
