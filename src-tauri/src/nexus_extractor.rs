@@ -78,6 +78,9 @@ fn detect_archive_format(archive_path: &Path) -> Result<&'static str, String> {
         if n >= 6 && &magic[..6] == b"7z\xBC\xAF\x27\x1C" {
             return Ok("7z");
         }
+        if n >= 4 && &magic[..4] == b"Rar!" {
+            return Ok("rar");
+        }
     }
 
     match ext.as_str() {
@@ -87,6 +90,7 @@ fn detect_archive_format(archive_path: &Path) -> Result<&'static str, String> {
         "nxs6" | "nxs" => Ok("nxs6"),
         "zip" => Ok("zip"),
         "7z" => Ok("7z"),
+        "rar" => Ok("rar"),
         "iso" => Ok("iso"),
         other => Err(format!("Unsupported archive format: .{other}")),
     }
@@ -132,9 +136,28 @@ pub fn extract_archive(archive_path: &Path, output_dir: &Path) -> Result<Vec<Pat
                 .map_err(|e| format!("7z extraction failed: {e}"))?;
             collect_files(output_dir)
         }
+        "rar" => extract_with_bsdtar(archive_path, output_dir, "RAR"),
         "iso" => extract_iso(archive_path, output_dir),
         other => Err(format!("Unsupported archive format: .{other}")),
     }
+}
+
+fn extract_with_bsdtar(archive_path: &Path, output_dir: &Path, label: &str) -> Result<Vec<PathBuf>, String> {
+    let mut cmd = std::process::Command::new("tar");
+    cmd.arg("-xf").arg(archive_path).arg("-C").arg(output_dir);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Failed to run tar for {label}: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("{label} extraction failed: {}", stderr.trim()));
+    }
+    collect_files(output_dir)
 }
 
 fn extract_iso(iso_path: &Path, output_dir: &Path) -> Result<Vec<PathBuf>, String> {

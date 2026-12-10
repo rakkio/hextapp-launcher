@@ -1526,10 +1526,42 @@ async fn download_and_install_item(
                     message: "Descargando partes verificadas (chunks)...".into(),
                 },
             );
-            match manifest_verifier::install_from_chunked_manifest(
+            let app_cb = app.clone();
+            let task_cb = task_id.clone();
+            let id_cb = id.clone();
+            let title_cb = title.clone();
+            let progress_cb: std::sync::Arc<dyn Fn(usize, usize, u64, u64) + Send + Sync> =
+                std::sync::Arc::new(move |part_idx, total_parts, done_bytes, total_bytes| {
+                    let pct = if total_bytes > 0 {
+                        ((done_bytes as f64 / total_bytes as f64) * 100.0).min(99.0)
+                    } else if total_parts > 0 {
+                        (((part_idx.saturating_sub(1)) as f64 / total_parts as f64) * 100.0).min(99.0)
+                    } else {
+                        5.0
+                    };
+                    emit_progress(
+                        &app_cb,
+                        DownloadProgress {
+                            task_id: task_cb.clone(),
+                            item_id: id_cb.clone(),
+                            title: title_cb.clone(),
+                            stage: "downloading".into(),
+                            progress: pct,
+                            downloaded_bytes: done_bytes,
+                            total_bytes,
+                            speed_mbps: None,
+                            can_pause: false,
+                            message: format!(
+                                "Descargando parte {part_idx}/{total_parts}..."
+                            ),
+                        },
+                    );
+                });
+            match manifest_verifier::install_from_chunked_manifest_with_progress(
                 "https://api.hextapp.com".to_string(),
                 slug.clone(),
                 install_dir.to_string_lossy().to_string(),
+                Some(progress_cb),
             )
             .await
             {
@@ -1594,9 +1626,236 @@ async fn download_and_install_item(
             candidates.push(download_url.clone());
         }
 
-        let total_mirrors = candidates.len();
+        let mut downloaded_multipart = false;
         let mut final_err: Option<String> = None;
 
+        if let Some(part_groups) = group_multipart_candidates(&candidates) {
+            let total_parts = part_groups.len();
+            write_log(&format!(
+                "detected multi-part archive ({total_parts} parts), downloading all parts sequentially"
+            ));
+            let mut part_files: Vec<PathBuf> = Vec::with_capacity(total_parts);
+            let mut mp_err: Option<String> = None;
+
+            for (idx, (part_num, part_mirrors)) in part_groups.iter().enumerate() {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    mp_err = Some("Descarga cancelada por el usuario.".to_string());
+                    break;
+                }
+                let base_pct = (idx as f64 / total_parts as f64) * 100.0;
+                emit_progress(
+                    &app,
+                    DownloadProgress {
+                        task_id: task_id.clone(),
+                        item_id: id.clone(),
+                        title: title.clone(),
+                        stage: "downloading".into(),
+                        progress: base_pct,
+                        downloaded_bytes: 0,
+                        total_bytes: 0,
+                        speed_mbps: None,
+                        can_pause: true,
+                        message: format!(
+                            "Descargando parte {}/{total_parts} (#{part_num})...",
+                            idx + 1
+                        ),
+                    },
+                );
+
+                let mut part_ok = false;
+                let mut part_last_err = String::from("No mirrors for part");
+                for active_url in part_mirrors {
+                    let active_filename = active_url
+                        .split('?')
+                        .next()
+                        .and_then(|s| s.rsplit('/').next())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&filename)
+                        .to_string();
+                    let mut part_path = downloads_dir.join(&active_filename);
+                    let is_gofile_m = active_url.to_ascii_lowercase().contains("gofile.io/d/");
+                    let is_mediafire_m = active_url.to_ascii_lowercase().contains("mediafire.com/");
+
+                    let mut resolved_direct_m: Option<String> = None;
+                    if is_gofile_m {
+                        let probe_url = format!("https://api.hextapp.com/api/download/{id}?json=1");
+                        if let Ok(resp) = reqwest::Client::new().get(&probe_url).send().await {
+                            if resp.status().is_success() {
+                                if let Ok(json) = resp.json::<serde_json::Value>().await {
+                                    if let Some(u) = json
+                                        .get("data")
+                                        .and_then(|d| d.get("url"))
+                                        .and_then(|u| u.as_str())
+                                        .filter(|u| u.starts_with("https://") && !u.contains("gofile.io/d/"))
+                                    {
+                                        resolved_direct_m = Some(u.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let is_web_host_m = (is_gofile_m && resolved_direct_m.is_none()) || is_mediafire_m;
+                    let effective_m = resolved_direct_m.unwrap_or_else(|| active_url.clone());
+
+                    let dl_res = if is_web_host_m {
+                        download_via_webview(
+                            &app,
+                            &task_id,
+                            &id,
+                            &title,
+                            &slug,
+                            active_url,
+                            &downloads_dir,
+                            Arc::clone(&cancel_flag),
+                        )
+                        .await
+                        .map(|p| {
+                            part_path = p;
+                        })
+                    } else {
+                        match download_file(
+                            &app,
+                            &task_id,
+                            &id,
+                            &title,
+                            &effective_m,
+                            &part_path,
+                            Arc::clone(&cancel_flag),
+                            Arc::clone(&pause_flag),
+                        )
+                        .await
+                        {
+                            Ok(()) => Ok(()),
+                            Err(err) if err.contains("WEB_PAGE_FALLBACK") => download_via_webview(
+                                &app,
+                                &task_id,
+                                &id,
+                                &title,
+                                &slug,
+                                active_url,
+                                &downloads_dir,
+                                Arc::clone(&cancel_flag),
+                            )
+                            .await
+                            .map(|p| {
+                                part_path = p;
+                            }),
+                            Err(err) => Err(err),
+                        }
+                    };
+
+                    match dl_res {
+                        Ok(()) => {
+                            part_files.push(part_path);
+                            part_ok = true;
+                            break;
+                        }
+                        Err(e) => {
+                            part_last_err = e;
+                        }
+                    }
+                }
+
+                if !part_ok {
+                    mp_err = Some(format!(
+                        "Error descargando parte {}/{total_parts}: {part_last_err}",
+                        idx + 1
+                    ));
+                    break;
+                }
+            }
+
+            if let Some(err) = mp_err {
+                final_err = Some(err);
+            } else if let Some(first_part) = part_files.first().cloned() {
+                let first_lower = first_part.to_string_lossy().to_ascii_lowercase();
+                let mut temp_combined: Option<PathBuf> = None;
+                let extract_target = if first_lower.ends_with(".nxs6.001")
+                    || first_lower.ends_with(".nxar.001")
+                {
+                    first_part.clone()
+                } else if first_lower.ends_with(".001") {
+                    let stem_name = first_part
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("combined.7z");
+                    let combined_path = downloads_dir.join(stem_name);
+                    let parts_clone = part_files.clone();
+                    let comb_clone = combined_path.clone();
+                    tokio::task::spawn_blocking(move || -> Result<(), String> {
+                        use std::io::{Read, Write};
+                        let mut out = fs::File::create(&comb_clone)
+                            .map_err(|e| format!("Failed to create combined archive: {e}"))?;
+                        let mut buf = vec![0u8; 1024 * 1024];
+                        for pf in &parts_clone {
+                            let mut f = fs::File::open(pf)
+                                .map_err(|e| format!("Failed to open part {}: {e}", pf.display()))?;
+                            loop {
+                                let n = f.read(&mut buf).map_err(|e| format!("Read part error: {e}"))?;
+                                if n == 0 {
+                                    break;
+                                }
+                                out.write_all(&buf[..n]).map_err(|e| format!("Write combined error: {e}"))?;
+                            }
+                        }
+                        Ok(())
+                    })
+                    .await
+                    .map_err(|e| format!("Combine task panicked: {e}"))??;
+                    temp_combined = Some(combined_path.clone());
+                    combined_path
+                } else {
+                    first_part.clone()
+                };
+
+                emit_progress(
+                    &app,
+                    DownloadProgress {
+                        task_id: task_id.clone(),
+                        item_id: id.clone(),
+                        title: title.clone(),
+                        stage: "extracting".into(),
+                        progress: 0.0,
+                        downloaded_bytes: 0,
+                        total_bytes: 0,
+                        speed_mbps: None,
+                        can_pause: false,
+                        message: format!("Extrayendo {total_parts} partes..."),
+                    },
+                );
+                let target_clone = extract_target.clone();
+                let install_clone = install_dir.clone();
+                let extract_res = tokio::task::spawn_blocking(move || {
+                    nexus_extractor::extract_archive(&target_clone, &install_clone)
+                })
+                .await
+                .map_err(|e| format!("Extraction task panicked: {e}"))?;
+
+                if let Some(ref tc) = temp_combined {
+                    let _ = fs::remove_file(tc);
+                }
+                if settings.delete_archive_after_extract {
+                    for pf in &part_files {
+                        let _ = fs::remove_file(pf);
+                    }
+                }
+
+                match extract_res {
+                    Ok(_) => {
+                        downloaded_multipart = true;
+                        final_err = None;
+                    }
+                    Err(e) => {
+                        final_err = Some(e);
+                    }
+                }
+            }
+        }
+
+        let total_mirrors = candidates.len();
+
+        if !downloaded_multipart && final_err.is_none() {
         for (mirror_idx, active_url) in candidates.iter().enumerate() {
             if cancel_flag.load(Ordering::SeqCst) {
                 final_err = Some("Descarga cancelada por el usuario.".to_string());
@@ -1617,7 +1876,7 @@ async fn download_and_install_item(
             let is_mediafire_m = active_url.to_ascii_lowercase().contains("mediafire.com/");
 
             let mut resolved_direct_m: Option<String> = None;
-            if is_gofile_m || active_url.starts_with("http://") {
+            if is_gofile_m {
                 let probe_url = format!("https://api.hextapp.com/api/download/{id}?json=1");
                 if let Ok(resp) = reqwest::Client::new().get(&probe_url).send().await {
                     if resp.status().is_success() {
@@ -1638,8 +1897,6 @@ async fn download_and_install_item(
             let is_web_host_m = (is_gofile_m && resolved_direct_m.is_none()) || is_mediafire_m;
             let effective_m = if let Some(ref direct) = resolved_direct_m {
                 direct.clone()
-            } else if active_url.starts_with("http://") {
-                format!("https://api.hextapp.com/api/download/{id}")
             } else {
                 active_url.clone()
             };
@@ -1844,6 +2101,7 @@ async fn download_and_install_item(
             final_err = None;
             break;
         }
+        } // end if !downloaded_multipart && final_err.is_none()
 
         if let Some(err) = final_err {
             state.cancellations.lock().unwrap().remove(&task_id);
@@ -2726,4 +2984,93 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Hextapp Launcher");
+}
+
+fn extract_part_number(url: &str) -> Option<usize> {
+    let fname = url
+        .split('?')
+        .next()
+        .and_then(|s| s.rsplit('/').next())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if fname.is_empty() {
+        return None;
+    }
+    // Pattern 1: numeric split suffix like .001, .002, ..., .999
+    if let Some((_, ext)) = fname.rsplit_once('.') {
+        if ext.len() == 3 && ext.chars().all(|c| c.is_ascii_digit()) {
+            if let Ok(n) = ext.parse::<usize>() {
+                if n >= 1 {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    // Pattern 2: partN / part0N before extension or at end (e.g. .part1.rar, _part02.zip)
+    if let Some(pos) = fname.rfind("part") {
+        let rest = &fname[pos + 4..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            let after = &rest[digits.len()..];
+            if after.is_empty() || after.starts_with('.') || after.starts_with('_') || after.starts_with('-') {
+                if let Ok(n) = digits.parse::<usize>() {
+                    if n >= 1 {
+                        return Some(n);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn group_multipart_candidates(candidates: &[String]) -> Option<Vec<(usize, Vec<String>)>> {
+    use std::collections::BTreeMap;
+    let mut groups: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for url in candidates {
+        if let Some(part_num) = extract_part_number(url) {
+            groups.entry(part_num).or_default().push(url.clone());
+        }
+    }
+    if groups.len() < 2 {
+        return None;
+    }
+    Some(groups.into_iter().collect())
+}
+
+#[cfg(test)]
+mod multipart_tests {
+    use super::*;
+
+    #[test]
+    fn detects_numbered_split_parts_in_order() {
+        let urls = vec![
+            "http://23.239.114.233/dl/game.nxs6.003".to_string(),
+            "http://23.239.114.233/dl/game.nxs6.001".to_string(),
+            "http://23.239.114.233/dl/game.nxs6.002".to_string(),
+        ];
+        let grouped = group_multipart_candidates(&urls).expect("should detect multipart");
+        assert_eq!(grouped.len(), 3);
+        assert_eq!(grouped[0].0, 1);
+        assert_eq!(grouped[1].0, 2);
+        assert_eq!(grouped[2].0, 3);
+    }
+
+    #[test]
+    fn detects_part_n_rar_and_ignores_single_file_mirrors() {
+        let rar_urls = vec![
+            "https://host/game.part2.rar?token=abc".to_string(),
+            "https://host/game.part1.rar?token=abc".to_string(),
+        ];
+        let grouped = group_multipart_candidates(&rar_urls).expect("should detect part1/part2");
+        assert_eq!(grouped.len(), 2);
+        assert_eq!(grouped[0].0, 1);
+        assert_eq!(grouped[1].0, 2);
+
+        let single_mirrors = vec![
+            "https://mirror1.example/game.nx6r".to_string(),
+            "https://mirror2.example/game.nx6r".to_string(),
+        ];
+        assert!(group_multipart_candidates(&single_mirrors).is_none());
+    }
 }

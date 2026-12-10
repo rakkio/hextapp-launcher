@@ -419,11 +419,14 @@ fn copy_dir_filtered(
     Ok(copied)
 }
 
+type ChunkProgressCb = std::sync::Arc<dyn Fn(usize, usize, u64, u64) + Send + Sync>;
+
 async fn download_chunks_and_extract(
     api_base: String,
     slug: String,
     install_dir: String,
     only_repair_paths: Option<Vec<String>>,
+    on_progress: Option<ChunkProgressCb>,
 ) -> Result<ManifestVerifyReport, String> {
     let raw_resp = fetch_remote_manifest(api_base.clone(), slug.clone()).await?;
     let manifest = raw_resp
@@ -464,7 +467,22 @@ async fn download_chunks_and_extract(
 
     let mut gofile_token: Option<String> = None;
     let assembled_path = work_dir.join(&archive_name);
-    let mut chunk_paths: Vec<PathBuf> = Vec::with_capacity(chunks.len());
+    let total_chunks = chunks.len();
+    let total_expected_bytes: u64 = chunks
+        .iter()
+        .filter_map(|c| c.get("s").and_then(|v| v.as_u64()))
+        .sum();
+    let first_chunk_sha = chunks
+        .first()
+        .and_then(|c| c.get("h"))
+        .and_then(|h| h.as_str())
+        .unwrap_or("")
+        .to_string();
+    let is_nexus_split = total_chunks > 1
+        && (archive_name.to_ascii_lowercase().ends_with(".nxs6")
+            || archive_name.to_ascii_lowercase().ends_with(".nxar"));
+    let mut downloaded_bytes_sum: u64 = 0;
+    let mut chunk_paths: Vec<PathBuf> = Vec::with_capacity(total_chunks);
 
     for (idx, ch) in chunks.iter().enumerate() {
         let urls = ch
@@ -473,7 +491,16 @@ async fn download_chunks_and_extract(
             .cloned()
             .unwrap_or_default();
         let expected_chunk_sha = ch.get("h").and_then(|h| h.as_str()).unwrap_or("");
-        let chunk_file = work_dir.join(format!("chunk_{:04}.part", idx));
+        let chunk_size = ch.get("s").and_then(|v| v.as_u64()).unwrap_or(0);
+        let chunk_file = if is_nexus_split {
+            work_dir.join(format!("{}.{:03}", archive_name, idx + 1))
+        } else {
+            work_dir.join(format!("chunk_{:04}.part", idx))
+        };
+
+        if let Some(ref cb) = on_progress {
+            cb(idx + 1, total_chunks, downloaded_bytes_sum, total_expected_bytes);
+        }
 
         let mut downloaded = false;
         let mut last_err = String::from("No mirror URLs for chunk");
@@ -516,40 +543,52 @@ async fn download_chunks_and_extract(
             return Err(format!("Failed to download chunk {}: {}", idx, last_err));
         }
         chunk_paths.push(chunk_file);
+        downloaded_bytes_sum = downloaded_bytes_sum.saturating_add(chunk_size);
+        if let Some(ref cb) = on_progress {
+            cb(idx + 1, total_chunks, downloaded_bytes_sum, total_expected_bytes);
+        }
     }
 
-    // Reassemble chunks into archive_name (or extract directly if single chunk)
-    {
-        use std::io::{Read, Write};
-        let mut out = File::create(&assembled_path).map_err(|e| e.to_string())?;
-        let mut buf = vec![0u8; 1024 * 1024];
-        for cp in &chunk_paths {
-            let mut f = File::open(cp).map_err(|e| e.to_string())?;
-            loop {
-                let n = f.read(&mut buf).map_err(|e| e.to_string())?;
-                if n == 0 {
-                    break;
+    let extract_target = if is_nexus_split {
+        chunk_paths[0].clone()
+    } else {
+        // Reassemble chunks into archive_name
+        {
+            use std::io::{Read, Write};
+            let mut out = File::create(&assembled_path).map_err(|e| e.to_string())?;
+            let mut buf = vec![0u8; 1024 * 1024];
+            for cp in &chunk_paths {
+                let mut f = File::open(cp).map_err(|e| e.to_string())?;
+                loop {
+                    let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+                    if n == 0 {
+                        break;
+                    }
+                    out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
                 }
-                out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+                let _ = std::fs::remove_file(cp);
             }
-            let _ = std::fs::remove_file(cp);
         }
-    }
 
-    if !expected_archive_sha.is_empty() {
-        let actual = sha256_file(&assembled_path)?;
-        if !actual.eq_ignore_ascii_case(&expected_archive_sha) {
-            let _ = std::fs::remove_dir_all(&work_dir);
-            return Err("Reassembled archive SHA-256 mismatch".to_string());
+        // Only verify archive-level SHA-256 when it's a single-chunk archive or when
+        // archive.sha256 is distinct from chunk[0].h (multi-part manifests store part-0 hash).
+        let should_check_archive_sha = !expected_archive_sha.is_empty()
+            && (total_chunks == 1 || !expected_archive_sha.eq_ignore_ascii_case(&first_chunk_sha));
+        if should_check_archive_sha {
+            let actual = sha256_file(&assembled_path)?;
+            if !actual.eq_ignore_ascii_case(&expected_archive_sha) {
+                let _ = std::fs::remove_dir_all(&work_dir);
+                return Err("Reassembled archive SHA-256 mismatch".to_string());
+            }
         }
-    }
+        assembled_path.clone()
+    };
 
     let extract_stage = work_dir.join("extracted");
     std::fs::create_dir_all(&extract_stage).map_err(|e| e.to_string())?;
 
-    let assembled_clone = assembled_path.clone();
     let stage_clone = extract_stage.clone();
-    tokio::task::spawn_blocking(move || crate::nexus_extractor::extract_archive(&assembled_clone, &stage_clone))
+    tokio::task::spawn_blocking(move || crate::nexus_extractor::extract_archive(&extract_target, &stage_clone))
         .await
         .map_err(|e| format!("Extract join error: {}", e))??;
 
@@ -565,13 +604,22 @@ async fn download_chunks_and_extract(
     verify_install_manifest(install_dir, manifest).await
 }
 
+pub async fn install_from_chunked_manifest_with_progress(
+    api_base: String,
+    slug: String,
+    install_dir: String,
+    on_progress: Option<ChunkProgressCb>,
+) -> Result<ManifestVerifyReport, String> {
+    download_chunks_and_extract(api_base, slug, install_dir, None, on_progress).await
+}
+
 #[tauri::command]
 pub async fn install_from_chunked_manifest(
     api_base: String,
     slug: String,
     install_dir: String,
 ) -> Result<ManifestVerifyReport, String> {
-    download_chunks_and_extract(api_base, slug, install_dir, None).await
+    download_chunks_and_extract(api_base, slug, install_dir, None, None).await
 }
 
 #[tauri::command]
@@ -599,5 +647,5 @@ pub async fn repair_install_from_manifest(
         repair_paths.push(f.path);
     }
 
-    download_chunks_and_extract(api_base, slug, install_dir, Some(repair_paths)).await
+    download_chunks_and_extract(api_base, slug, install_dir, Some(repair_paths), None).await
 }
