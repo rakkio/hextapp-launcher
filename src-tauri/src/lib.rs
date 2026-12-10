@@ -2440,7 +2440,6 @@ async fn download_via_webview(
     let cancel_flag_close = Arc::clone(&cancel_flag);
 
     let dest_dir = downloads_dir.join(slug);
-    let _ = fs::remove_dir_all(&dest_dir);
     let _ = fs::create_dir_all(&dest_dir);
     let dest_dir_poll = dest_dir.clone();
     let dest_dir_close = dest_dir.clone();
@@ -2450,10 +2449,33 @@ async fn download_via_webview(
     let title_clone = title.to_string();
     let win_label = format!("ext-dl-{}", Uuid::new_v4().simple());
 
+    let auto_click_js = r#"
+        (function() {
+            if (!location.hostname.includes('gofile.io')) return;
+            var clicked = false;
+            var tries = 0;
+            var timer = setInterval(function() {
+                if (clicked || ++tries > 60) { clearInterval(timer); return; }
+                var btns = document.querySelectorAll('#filesContentTable button, button.item_open, button[data-action="download"], a.item_open, button');
+                for (var i = 0; i < btns.length; i++) {
+                    var b = btns[i];
+                    var txt = (b.innerText || b.title || b.getAttribute('aria-label') || '').toLowerCase();
+                    if (txt.includes('download') && !txt.includes('all') && b.offsetParent !== null) {
+                        clicked = true;
+                        clearInterval(timer);
+                        b.click();
+                        return;
+                    }
+                }
+            }, 600);
+        })();
+    "#;
+
     let window = WebviewWindowBuilder::new(app, &win_label, WebviewUrl::External(parsed))
         .title(&format!("Hextapp — Descargar {title}"))
         .inner_size(1040.0, 720.0)
         .center()
+        .initialization_script(auto_click_js)
         .on_download(move |webview, event| match event {
             DownloadEvent::Requested { url: _, destination } => {
                 let file_name = destination
