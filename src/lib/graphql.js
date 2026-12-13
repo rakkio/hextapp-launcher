@@ -312,6 +312,60 @@ export async function fetchCatalog({
   };
 }
 
+const ITEM_BY_SLUG_OR_ID_QUERY = `
+  query LauncherItemBySlugOrId($id: ID, $slug: String) {
+    item(id: $id, slug: $slug) {
+      id
+      name
+      slug
+      description
+      shortDescription
+      contentType
+      platform
+      currentVersion
+      currentSize
+      downloads
+      rating
+      currentDownloadUrl
+      downloadUrl
+      logo {
+        url
+        alt
+      }
+      images {
+        url
+        alt
+      }
+      category {
+        id
+        name
+        slug
+      }
+    }
+  }
+`;
+
+export async function fetchItemBySlugOrId(slugOrId) {
+  const key = String(slugOrId || '').trim();
+  if (!key) return null;
+  const isObjectId = /^[0-9a-fA-F]{24}$/.test(key);
+  try {
+    const data = await runGraphql(
+      ITEM_BY_SLUG_OR_ID_QUERY,
+      isObjectId ? { id: key } : { slug: key }
+    );
+    const it = data?.item;
+    if (!it) return null;
+    return {
+      ...it,
+      coverImage: it.logo?.url || it.images?.[0]?.url || null,
+      downloadUrl: it.currentDownloadUrl || it.downloadUrl || null,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchItemReleases(slug) {
   if (!slug) return [];
   try {

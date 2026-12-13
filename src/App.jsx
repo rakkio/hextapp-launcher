@@ -31,7 +31,7 @@ import ArcadeView from './components/ArcadeView.jsx';
 import AuthModal from './components/AuthModal.jsx';
 import AdSlot from './components/AdSlot.jsx';
 import ContextMenu from './components/ContextMenu.jsx';
-import { fetchCatalog, inferItemKind, resolveItemDownloadUrl } from './lib/graphql.js';
+import { fetchCatalog, fetchItemBySlugOrId, inferItemKind, resolveItemDownloadUrl } from './lib/graphql.js';
 import { invokeCmd, listenEvent, onDeepLink } from './lib/tauriBridge.js';
 import { LANGUAGES, useI18n } from './lib/i18n.js';
 
@@ -248,8 +248,33 @@ export default function App() {
       unlistenLibraryUpdated = fn;
     });
 
+    const handleDeepLinkUrls = async (rawUrls) => {
+      const list = Array.isArray(rawUrls) ? rawUrls : rawUrls ? [rawUrls] : [];
+      const raw = list.find((u) => typeof u === 'string' && u.toLowerCase().startsWith('hextapp://'));
+      if (!raw) return;
+      const cleaned = raw.replace(/^hextapp:\/\//i, '').replace(/^\/+/, '');
+      const parts = cleaned.split('/').filter(Boolean);
+      const slugOrId = decodeURIComponent(parts.length >= 2 ? parts[1] : parts[0] || '').trim();
+      setTab('explore');
+      if (!slugOrId) return;
+      pushToast(`Abriendo ${slugOrId} en el launcher...`, 'info', 2500);
+      const item = await fetchItemBySlugOrId(slugOrId);
+      if (item) {
+        setExternalSelectedItem(item);
+      } else {
+        setSearchInput(slugOrId);
+        setActiveSearch(slugOrId);
+      }
+    };
+
+    invokeCmd('take_pending_deep_link')
+      .then((initialUrl) => {
+        if (initialUrl) handleDeepLinkUrls([initialUrl]);
+      })
+      .catch(() => {});
+
     onDeepLink((urls) => {
-      if (urls?.length) setTab('explore');
+      handleDeepLinkUrls(urls);
     }).then((fn) => {
       unlistenDeep = fn;
     });

@@ -1497,12 +1497,16 @@ async fn download_and_install_item(
 
     // 1. Prefer chunked/parts manifest when available on api.hextapp.com
     let mut installed_via_chunks = false;
-    if let Ok(raw_manifest) = manifest_verifier::fetch_remote_manifest(
+    match manifest_verifier::fetch_remote_manifest(
         "https://api.hextapp.com".to_string(),
         slug.clone(),
     )
     .await
     {
+        Err(e) => {
+            write_log(&format!("fetch_remote_manifest failed (continuing to mirror fallback): {e}"));
+        }
+        Ok(raw_manifest) => {
         let manifest_obj = raw_manifest.get("manifest").unwrap_or(&raw_manifest);
         let has_chunks = manifest_obj
             .get("chunks")
@@ -1629,6 +1633,9 @@ async fn download_and_install_item(
                                 let Some(u_str) = u_val.as_str() else { continue };
                                 let low = u_str.to_ascii_lowercase();
                                 let res = if low.contains("gofile.io/d/") || low.contains("mediafire.com/") {
+                                    if idx > 0 {
+                                        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                                    }
                                     download_via_webview(
                                         &app,
                                         &task_id,
@@ -1722,13 +1729,21 @@ async fn download_and_install_item(
 
                             let target_clone = extract_target.clone();
                             let install_clone = install_dir.clone();
-                            if let Ok(Ok(_)) = tokio::task::spawn_blocking(move || {
+                            match tokio::task::spawn_blocking(move || {
                                 nexus_extractor::extract_archive(&target_clone, &install_clone)
                             })
                             .await
                             {
-                                installed_via_chunks = true;
-                                write_log(&format!("WebView/HTTP chunk fallback extracted {total_parts} parts OK"));
+                                Ok(Ok(_)) => {
+                                    installed_via_chunks = true;
+                                    write_log(&format!("WebView/HTTP chunk fallback extracted {total_parts} parts OK"));
+                                }
+                                Ok(Err(e)) => {
+                                    write_log(&format!("WebView/HTTP chunk fallback extract error: {e}"));
+                                }
+                                Err(e) => {
+                                    write_log(&format!("WebView/HTTP chunk fallback join error: {e}"));
+                                }
                             }
                             if let Some(ref tc) = temp_combined {
                                 let _ = fs::remove_file(tc);
@@ -1738,10 +1753,19 @@ async fn download_and_install_item(
                                     let _ = fs::remove_file(pf);
                                 }
                             }
+                        } else if !installed_via_chunks && total_parts > 1 {
+                            let err_msg = format!(
+                                "No se pudieron descargar todas las partes del juego ({}/{} partes listas). Reintenta en unos segundos.",
+                                part_files.len(),
+                                total_parts
+                            );
+                            write_log(&err_msg);
+                            return Err(err_msg);
                         }
                     }
                 }
             }
+        }
         }
     }
 
@@ -3075,12 +3099,41 @@ fn install_game_redistributables(
     ))
 }
 
+struct PendingDeepLink(Mutex<Option<String>>);
+
+#[tauri::command]
+fn take_pending_deep_link(state: tauri::State<PendingDeepLink>) -> Option<String> {
+    state.0.lock().ok().and_then(|mut guard| guard.take())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.unminimize();
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+            let urls: Vec<String> = argv
+                .into_iter()
+                .filter(|a| a.to_ascii_lowercase().starts_with("hextapp://"))
+                .collect();
+            if !urls.is_empty() {
+                let _ = app.emit("deep-link://new-url", urls);
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_deep_link::init())
         .setup(|app| {
+            #[cfg(desktop)]
+            {
+                use tauri_plugin_deep_link::DeepLinkExt;
+                let _ = app.deep_link().register_all();
+            }
+            let initial_deep_link = std::env::args()
+                .find(|a| a.to_ascii_lowercase().starts_with("hextapp://"));
+            app.manage(PendingDeepLink(Mutex::new(initial_deep_link)));
             let data_dir = app
                 .path()
                 .app_data_dir()
@@ -3154,6 +3207,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            take_pending_deep_link,
             graphql_query,
             auth_login,
             auth_register,

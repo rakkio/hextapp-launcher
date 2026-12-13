@@ -220,8 +220,8 @@ pub async fn fetch_remote_manifest(
     let base = api_base.trim_end_matches('/');
     let trimmed_slug = slug.trim();
     let client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(3))
-        .timeout(std::time::Duration::from_secs(5))
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(25))
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -291,6 +291,9 @@ pub async fn report_dead_http_mirror(api_base: String, slug: String) -> Result<b
 
 static GOFILE_WT_CACHE: std::sync::OnceLock<tokio::sync::Mutex<Option<(String, std::time::Instant)>>> =
     std::sync::OnceLock::new();
+static GOFILE_GUEST_TOKEN_CACHE: std::sync::OnceLock<tokio::sync::Mutex<Option<(String, std::time::Instant)>>> =
+    std::sync::OnceLock::new();
+static GOFILE_API_BLOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn jitter_ms(max_ms: u64) -> u64 {
     let nanos = std::time::SystemTime::now()
@@ -340,10 +343,20 @@ async fn get_gofile_website_token(client: &reqwest::Client) -> String {
 }
 
 async fn ensure_gofile_guest_token(client: &reqwest::Client) -> Result<String, String> {
+    let lock = GOFILE_GUEST_TOKEN_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
+    {
+        let guard = lock.lock().await;
+        if let Some((ref tok, ts)) = *guard {
+            if ts.elapsed() < std::time::Duration::from_secs(1800) && !tok.is_empty() {
+                return Ok(tok.clone());
+            }
+        }
+    }
+
     let mut last_err = String::from("GoFile guest auth failed");
     for attempt in 0..3u32 {
         if attempt > 0 {
-            let wait_ms = (1200u64 << attempt) + jitter_ms(600);
+            let wait_ms = (1500u64 << attempt) + jitter_ms(700);
             tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
         }
         match client
@@ -362,9 +375,13 @@ async fn ensure_gofile_guest_token(client: &reqwest::Client) -> Result<String, S
                         .get("data")
                         .and_then(|d| d.get("token"))
                         .and_then(|t| t.as_str())
+                        .filter(|s| !s.is_empty())
                     {
+                        let mut guard = lock.lock().await;
+                        *guard = Some((tok.to_string(), std::time::Instant::now()));
                         return Ok(tok.to_string());
                     }
+                    last_err = format!("GoFile guest auth error: {}", json);
                 }
             }
             Err(e) => {
@@ -387,13 +404,17 @@ pub async fn resolve_gofile_direct_url(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| format!("Invalid GoFile URL: {}", gofile_url))?;
 
+    if GOFILE_API_BLOCKED.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err("GOFILE_API_BLOCKED: use WebView fallback".to_string());
+    }
+
     let wt = get_gofile_website_token(client).await;
     let api_url = format!("https://api.gofile.io/contents/{}?wt={}", code, wt);
     let mut last_err = String::from("GoFile API error");
 
-    for attempt in 0..4u32 {
+    for attempt in 0..2u32 {
         if attempt > 0 {
-            let wait_ms = (1500u64 << (attempt - 1)) + jitter_ms(750);
+            let wait_ms = 2000 + jitter_ms(750);
             tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
         }
         if cached_token.is_none() {
@@ -420,16 +441,20 @@ pub async fn resolve_gofile_direct_url(
         if status_code == 404 {
             return Err("GOFILE_DEAD: 404 Not Found".to_string());
         }
-        if status_code == 429 || status_code == 403 || status_code == 401 || status_code >= 500 {
+        if status_code == 401 || status_code == 403 {
+            // GoFile requires premium for /contents API; fail fast so we don't burn rate-limit
+            GOFILE_API_BLOCKED.store(true, std::sync::atomic::Ordering::Relaxed);
+            return Err(format!("GOFILE_API_BLOCKED: HTTP {}", status_code));
+        }
+        if status_code == 429 || status_code >= 500 {
             let retry_after = resp
                 .headers()
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(0);
-            *cached_token = None;
             if retry_after > 0 {
-                tokio::time::sleep(std::time::Duration::from_secs(retry_after.min(20))).await;
+                tokio::time::sleep(std::time::Duration::from_secs(retry_after.min(10))).await;
             }
             last_err = format!("GoFile rate limit / HTTP {}", status_code);
             continue;
