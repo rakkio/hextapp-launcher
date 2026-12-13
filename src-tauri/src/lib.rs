@@ -1827,11 +1827,19 @@ async fn download_and_install_item(
         }
         Ok(raw_manifest) => {
         let manifest_obj = raw_manifest.get("manifest").unwrap_or(&raw_manifest);
-        expected_archive_size = manifest_obj
+        let has_archive_hash = manifest_obj
             .get("archive")
-            .and_then(|a| a.get("size"))
-            .and_then(|s| s.as_u64())
-            .filter(|&s| s > 0);
+            .and_then(|a| a.get("sha256"))
+            .and_then(|h| h.as_str())
+            .map(|h| h.trim().len() >= 32)
+            .unwrap_or(false);
+        if has_archive_hash {
+            expected_archive_size = manifest_obj
+                .get("archive")
+                .and_then(|a| a.get("size"))
+                .and_then(|s| s.as_u64())
+                .filter(|&s| s > 0);
+        }
         let has_chunks = manifest_obj
             .get("chunks")
             .and_then(|c| c.as_array())
@@ -2126,9 +2134,16 @@ async fn download_and_install_item(
         }
         let mut direct_candidates: Vec<String> = Vec::new();
         let mut web_candidates: Vec<String> = Vec::new();
+        let mut api_fallbacks: Vec<String> = Vec::new();
         for u in raw_candidates {
             let low = u.to_ascii_lowercase();
-            if low.contains("gofile.io/d/") || low.contains("mediafire.com/") {
+            if low.contains("api.hextapp.com/api/download/") {
+                api_fallbacks.push(u);
+            } else if low.contains("gofile.io/d/")
+                || low.contains("mediafire.com/")
+                || low.contains("buzzheavier.com/")
+                || low.contains("bzzhr.co/")
+            {
                 web_candidates.push(u);
             } else {
                 direct_candidates.push(u);
@@ -2136,6 +2151,7 @@ async fn download_and_install_item(
         }
         let mut candidates = direct_candidates;
         candidates.extend(web_candidates);
+        candidates.extend(api_fallbacks);
         if candidates.is_empty() {
             candidates.push(download_url.clone());
         }
