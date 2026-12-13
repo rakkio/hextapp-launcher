@@ -132,8 +132,12 @@ pub fn extract_archive(archive_path: &Path, output_dir: &Path) -> Result<Vec<Pat
         "nxs6" => extract_solid_archive(archive_path, output_dir),
         "zip" => extract_zip(archive_path, output_dir),
         "7z" => {
-            sevenz_rust::decompress_file(archive_path, output_dir)
-                .map_err(|e| format!("7z extraction failed: {e}"))?;
+            if let Err(err) = sevenz_rust::decompress_file(archive_path, output_dir) {
+                if extract_7z_external(archive_path, output_dir).is_ok() {
+                    return collect_files(output_dir);
+                }
+                return Err(format!("7z extraction failed: {err}"));
+            }
             collect_files(output_dir)
         }
         "rar" => extract_with_bsdtar(archive_path, output_dir, "RAR"),
@@ -158,6 +162,31 @@ fn extract_with_bsdtar(archive_path: &Path, output_dir: &Path, label: &str) -> R
         return Err(format!("{label} extraction failed: {}", stderr.trim()));
     }
     collect_files(output_dir)
+}
+
+fn extract_7z_external(archive_path: &Path, output_dir: &Path) -> Result<(), String> {
+    let candidates: &[&str] = &[
+        "7z",
+        r"C:\Program Files\7-Zip\7z.exe",
+        r"C:\Program Files (x86)\7-Zip\7z.exe",
+        r"C:\Program Files\NVIDIA Corporation\NVIDIA App\7z.exe",
+    ];
+    let out_arg = format!("-o{}", output_dir.display());
+    for bin in candidates {
+        let mut cmd = std::process::Command::new(bin);
+        cmd.arg("x").arg("-y").arg(&out_arg).arg(archive_path);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                return Ok(());
+            }
+        }
+    }
+    extract_with_bsdtar(archive_path, output_dir, "7z").map(|_| ())
 }
 
 fn extract_iso(iso_path: &Path, output_dir: &Path) -> Result<Vec<PathBuf>, String> {

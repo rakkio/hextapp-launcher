@@ -1584,6 +1584,7 @@ async fn download_and_install_item(
 
     // 1. Prefer chunked/parts manifest when available on api.hextapp.com
     let mut installed_via_chunks = false;
+    let mut expected_archive_size: Option<u64> = None;
     match manifest_verifier::fetch_remote_manifest(
         "https://api.hextapp.com".to_string(),
         slug.clone(),
@@ -1595,6 +1596,11 @@ async fn download_and_install_item(
         }
         Ok(raw_manifest) => {
         let manifest_obj = raw_manifest.get("manifest").unwrap_or(&raw_manifest);
+        expected_archive_size = manifest_obj
+            .get("archive")
+            .and_then(|a| a.get("size"))
+            .and_then(|s| s.as_u64())
+            .filter(|&s| s > 0);
         let has_chunks = manifest_obj
             .get("chunks")
             .and_then(|c| c.as_array())
@@ -2282,6 +2288,24 @@ async fn download_and_install_item(
                 }
                 final_err = Some(err);
                 break;
+            }
+
+            if let Some(exp_sz) = expected_archive_size {
+                let got_sz = fs::metadata(&archive_path).map(|m| m.len()).unwrap_or(0);
+                // Reject truncated mirror downloads (e.g. WebView2/host cutting stream at 1900 MiB)
+                if got_sz > 0 && got_sz < exp_sz.saturating_mul(95) / 100 {
+                    let trunc_err = format!(
+                        "Descarga truncada desde mirror {} ({got_sz} de {exp_sz} bytes esperados).",
+                        mirror_idx + 1
+                    );
+                    write_log(&trunc_err);
+                    let _ = fs::remove_file(&archive_path);
+                    final_err = Some(trunc_err);
+                    if !cancel_flag.load(Ordering::SeqCst) && mirror_idx + 1 < total_mirrors {
+                        continue;
+                    }
+                    break;
+                }
             }
 
             let expected_bytes = nexus_extractor::expected_uncompressed_bytes(&archive_path);
