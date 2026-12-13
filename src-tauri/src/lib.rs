@@ -1683,6 +1683,13 @@ async fn download_and_install_item(
                     if let Some(chunks_arr) = manifest_obj.get("chunks").and_then(|c| c.as_array()) {
                         let mut sorted_chunks = chunks_arr.clone();
                         sorted_chunks.sort_by_key(|c| c.get("i").and_then(|v| v.as_u64()).unwrap_or(0));
+                        let unique_chunk_urls: std::collections::HashSet<&str> = sorted_chunks
+                            .iter()
+                            .filter_map(|c| c.get("u").and_then(|u| u.as_array()).and_then(|a| a.first()).and_then(|v| v.as_str()))
+                            .collect();
+                        if sorted_chunks.len() > 1 && unique_chunk_urls.len() <= 1 {
+                            write_log("manifest chunks share a single URL — skipping chunk loop for single-archive fallback");
+                        } else {
                         let total_parts = sorted_chunks.len();
                         let archive_name = manifest_obj
                             .get("archive")
@@ -1848,6 +1855,7 @@ async fn download_and_install_item(
                             );
                             write_log(&err_msg);
                             return Err(err_msg);
+                        }
                         }
                     }
                 }
