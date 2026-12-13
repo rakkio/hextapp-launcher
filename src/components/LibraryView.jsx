@@ -7,6 +7,7 @@ import {
   Download,
   ExternalLink,
   FileCode2,
+  Flag,
   FolderCog,
   FolderOpen,
   Gamepad2,
@@ -24,6 +25,7 @@ import {
 import { invokeCmd, openFileDialog, saveFileDialog } from '../lib/tauriBridge.js';
 import { useI18n } from '../lib/i18n.js';
 import SecurityBadgeCard from './SecurityBadgeCard.jsx';
+import ReportBrokenButton, { ReportBrokenModal } from './ReportBrokenButton.jsx';
 
 function exeBasename(path) {
   if (!path) return '';
@@ -72,6 +74,7 @@ export default function LibraryView({ library, onLaunch, onRefresh, onNavigate, 
   const { t } = useI18n();
   const [pickingFor, setPickingFor] = useState(null);
   const [modeFor, setModeFor] = useState(null);
+  const [reportFor, setReportFor] = useState(null);
   const [selectedModeKey, setSelectedModeKey] = useState('pc');
   const [savingMode, setSavingMode] = useState(false);
   const [candidates, setCandidates] = useState([]);
@@ -448,6 +451,12 @@ export default function LibraryView({ library, onLaunch, onRefresh, onNavigate, 
           onNotify?.('Ruta copiada al portapapeles.', 'info', 2200);
         },
       },
+      {
+        id: 'report-broken',
+        label: 'Reportar enlace o juego roto',
+        icon: Flag,
+        onClick: () => setReportFor(item),
+      },
       { divider: true },
       {
         id: 'remove',
@@ -685,6 +694,7 @@ export default function LibraryView({ library, onLaunch, onRefresh, onNavigate, 
                     >
                       <Gamepad2 size={14} />
                     </button>
+                    <ReportBrokenButton itemId={item.id} itemName={item.title} compact />
                     <button
                       className="btn btn-danger lib-icon-btn"
                       title="Desinstalar"
@@ -1218,6 +1228,14 @@ export default function LibraryView({ library, onLaunch, onRefresh, onNavigate, 
             </div>
           </div>
         </div>
+      )}
+      {reportFor && (
+        <ReportBrokenModal
+          itemId={reportFor.id}
+          itemName={reportFor.title}
+          onClose={() => setReportFor(null)}
+          onReported={() => onNotify?.('Reporte enviado correctamente.', 'success', 3000)}
+        />
       )}
     </div>
   );

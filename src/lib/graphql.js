@@ -456,9 +456,10 @@ export async function resolveItemDownloadUrls(item) {
     addUrl(`https://api.hextapp.com/api/download/${item.id}`);
   }
 
-  // Prefer direct HTTP hosts (B2, VPS, Buzzheavier, FileDitch) before GoFile/MediaFire web hosts
-  const direct = candidates.filter((u) => !/gofile\.io\/d\/|mediafire\.com\//i.test(u));
-  const webHosts = candidates.filter((u) => /gofile\.io\/d\/|mediafire\.com\//i.test(u));
+  // Prefer direct HTTP hosts (B2, VPS, Pixeldrain, FileDitch) before web/CF-gated hosts (GoFile, MediaFire, Buzzheavier)
+  const webHostRe = /gofile\.io\/d\/|mediafire\.com\/|buzzheavier\.com\/|bzzhr\.co\//i;
+  const direct = candidates.filter((u) => !webHostRe.test(u));
+  const webHosts = candidates.filter((u) => webHostRe.test(u));
   return [...direct, ...webHosts];
 }
 

@@ -39,6 +39,7 @@ import {
 } from '../lib/graphql.js';
 import { useI18n } from '../lib/i18n.js';
 import SecurityBadgeCard from './SecurityBadgeCard.jsx';
+import ReportBrokenButton from './ReportBrokenButton.jsx';
 
 const CATEGORY_TILES = [
   { id: 'all', label: 'Todos', icon: Layers, platform: null, categorySlug: null },
@@ -351,6 +352,7 @@ export default function CatalogView({
                     <Download size={15} /> {busyItemId === selectedItem.id ? 'Preparando descarga...' : t('downloadNow')}
                   </button>
                 )}
+                <ReportBrokenButton itemId={selectedItem.id} itemName={selectedItem.name} />
               </div>
             </div>
           </div>

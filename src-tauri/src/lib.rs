@@ -541,13 +541,22 @@ fn set_item_launch_mode(
             item.status = "needs_exe_selection".to_string();
         }
     } else if clean_type == "retro" {
-        if item
+        let needs_rescan = item
             .executable_path
             .as_deref()
-            .map(|p| p.to_ascii_lowercase().ends_with(".exe"))
-            .unwrap_or(false)
-        {
-            item.executable_path = None;
+            .map(|p| {
+                let low = p.to_ascii_lowercase();
+                low.ends_with(".exe") || !Path::new(p).exists()
+            })
+            .unwrap_or(true);
+        if needs_rescan {
+            let reg = emulators::load_registry()?;
+            item.executable_path = item
+                .console_slug
+                .as_deref()
+                .and_then(|c| reg.systems.get(c))
+                .and_then(|sys| detector::find_rom_file(&install_path, &sys.extensions))
+                .map(|p| p.to_string_lossy().to_string());
         }
         item.is_installer = false;
         item.status = "installed".to_string();
@@ -960,11 +969,29 @@ async fn launch_game(
             .console_slug
             .as_deref()
             .ok_or_else(|| "Retro item missing consoleSlug".to_string())?;
-        let rom_path = item
+        let mut rom_path = item
             .executable_path
             .as_deref()
             .map(PathBuf::from)
-            .ok_or_else(|| "ROM file not detected in install folder".to_string())?;
+            .filter(|p| p.exists());
+        if rom_path.is_none() {
+            let install_dir = PathBuf::from(&item.install_path);
+            let reg = emulators::load_registry()?;
+            if let Some(found) = reg
+                .systems
+                .get(console)
+                .and_then(|sys| detector::find_rom_file(&install_dir, &sys.extensions))
+            {
+                let mut lib = state.library.lock().unwrap();
+                if let Some(entry) = lib.iter_mut().find(|i| i.id == item_id) {
+                    entry.executable_path = Some(found.to_string_lossy().to_string());
+                    let _ = save_json(&state.data_dir.join("library.json"), &*lib);
+                }
+                rom_path = Some(found);
+            }
+        }
+        let rom_path =
+            rom_path.ok_or_else(|| "ROM file not detected in install folder".to_string())?;
         emulators::launch_retro_rom(&emu_dir, console, &rom_path, input_mode).await?;
         state.discord.set_playing(
             &item.title,
