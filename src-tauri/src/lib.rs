@@ -1912,7 +1912,11 @@ async fn download_and_install_item(
         let mut downloaded_multipart = false;
         let mut final_err: Option<String> = None;
 
-        if let Some(part_groups) = group_multipart_candidates(&candidates) {
+        let mut part_groups_opt = group_multipart_candidates(&candidates);
+        if part_groups_opt.is_none() && !slug.is_empty() {
+            part_groups_opt = fetch_graphql_part_groups(&slug).await;
+        }
+        if let Some(part_groups) = part_groups_opt {
             let total_parts = part_groups.len();
             write_log(&format!(
                 "detected multi-part archive ({total_parts} parts), downloading all parts sequentially"
@@ -2077,7 +2081,9 @@ async fn download_and_install_item(
                     || first_lower.ends_with(".nxar.001")
                 {
                     first_part.clone()
-                } else if first_lower.ends_with(".001") {
+                } else if first_lower.ends_with(".001")
+                    || (part_files.len() > 1 && !first_lower.contains(".part"))
+                {
                     let stem_name = first_part
                         .file_stem()
                         .and_then(|s| s.to_str())
@@ -2952,6 +2958,11 @@ async fn download_file(
     let resp = resp_opt.ok_or_else(|| format!("HTTP 429 rate limited downloading {url}"))?;
 
     if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        let has_cf = resp.headers().get("cf-mitigated").is_some();
+        if code == 403 && (has_cf || url.to_ascii_lowercase().contains("buzzheavier.com")) {
+            return Err("WEB_PAGE_FALLBACK: cloudflare 403".to_string());
+        }
         return Err(format!("HTTP error {} downloading {url}", resp.status()));
     }
 
@@ -3385,6 +3396,84 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Hextapp Launcher");
+}
+
+async fn fetch_graphql_part_groups(slug: &str) -> Option<Vec<(usize, Vec<String>)>> {
+    let query = r#"
+        query ItemParts($slug: String!) {
+          item(slug: $slug) {
+            versions {
+              isActive
+              downloadLinks {
+                parts {
+                  partNumber
+                  url
+                  isActive
+                  mirrors { url isActive }
+                }
+              }
+            }
+          }
+        }
+    "#;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(12))
+        .build()
+        .ok()?;
+    let resp = client
+        .post("https://api.hextapp.com/graphql")
+        .json(&serde_json::json!({ "query": query, "variables": { "slug": slug } }))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: serde_json::Value = resp.json().await.ok()?;
+    let versions = body.get("data")?.get("item")?.get("versions")?.as_array()?;
+    let active_ver = versions
+        .iter()
+        .find(|v| v.get("isActive").and_then(|b| b.as_bool()) == Some(true))
+        .or_else(|| versions.first())?;
+    let parts = active_ver
+        .get("downloadLinks")?
+        .get("parts")?
+        .as_array()?;
+    let mut groups: Vec<(usize, Vec<String>)> = Vec::new();
+    for (idx, p) in parts.iter().enumerate() {
+        if p.get("isActive").and_then(|b| b.as_bool()) == Some(false) {
+            continue;
+        }
+        let part_num = p
+            .get("partNumber")
+            .and_then(|n| n.as_u64())
+            .map(|n| n as usize)
+            .unwrap_or(idx + 1);
+        let mut urls: Vec<String> = Vec::new();
+        if let Some(u) = p.get("url").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            urls.push(u.to_string());
+        }
+        if let Some(mirrors) = p.get("mirrors").and_then(|m| m.as_array()) {
+            for m in mirrors {
+                if m.get("isActive").and_then(|b| b.as_bool()) == Some(false) {
+                    continue;
+                }
+                if let Some(u) = m.get("url").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                    if !urls.iter().any(|x| x == u) {
+                        urls.push(u.to_string());
+                    }
+                }
+            }
+        }
+        if !urls.is_empty() {
+            groups.push((part_num, urls));
+        }
+    }
+    if groups.len() <= 1 {
+        return None;
+    }
+    groups.sort_by_key(|(n, _)| *n);
+    Some(groups)
 }
 
 fn extract_part_number(url: &str) -> Option<usize> {
