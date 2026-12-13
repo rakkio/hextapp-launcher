@@ -156,16 +156,53 @@ const RETRO_SLUGS = new Set([
   'nds',
   '3ds',
   'gamecube-wii',
+  'gamecube',
+  'wii',
   'wii-u',
   'switch',
   'ps1',
   'ps2',
   'ps3',
   'psp',
+  'ps-vita',
+  'xbox',
+  'xbox360',
   'mega-drive',
   'dreamcast',
+  'saturn',
   'mame',
+  'atari',
 ]);
+
+const RETRO_PLATFORM_MAP = {
+  SNES: 'snes',
+  NES: 'nes',
+  GAMEBOY: 'game-boy',
+  GBA: 'gba',
+  N64: 'n64',
+  NDS: 'nds',
+  '3DS': '3ds',
+  GAMECUBE: 'gamecube-wii',
+  WII: 'gamecube-wii',
+  WIIU: 'wii-u',
+  'WII-U': 'wii-u',
+  SWITCH: 'switch',
+  PS1: 'ps1',
+  PS2: 'ps2',
+  PS3: 'ps3',
+  PSP: 'psp',
+  PSVITA: 'ps-vita',
+  'PS-VITA': 'ps-vita',
+  XBOX: 'xbox',
+  XBOX360: 'xbox360',
+  MEGADRIVE: 'mega-drive',
+  GENESIS: 'mega-drive',
+  DREAMCAST: 'dreamcast',
+  SATURN: 'saturn',
+  ARCADE: 'mame',
+  MAME: 'mame',
+  ATARI: 'atari',
+};
 
 async function runGraphql(query, variables = {}) {
   let json;
@@ -217,6 +254,9 @@ export function inferItemKind(item) {
   if (RETRO_SLUGS.has(normalizedCat)) {
     return { itemType: 'retro', consoleSlug: normalizedCat };
   }
+  if (RETRO_PLATFORM_MAP[platform]) {
+    return { itemType: 'retro', consoleSlug: RETRO_PLATFORM_MAP[platform] };
+  }
   if (isApplePlatformItem(item)) {
     const isIos = platform === 'IOS' || contentType === 'ipa' || rawSlug.includes('-ios');
     return { itemType: isIos ? 'ios' : 'macos', consoleSlug: null };
@@ -230,9 +270,18 @@ export function inferItemKind(item) {
     return { itemType: 'android', consoleSlug: null };
   }
   for (const slug of RETRO_SLUGS) {
-    if (rawCat.includes(slug)) {
+    if (rawCat.includes(slug) || rawSlug.includes(`-${slug}`)) {
       return { itemType: 'retro', consoleSlug: slug };
     }
+  }
+  if (
+    contentType === 'iso' ||
+    contentType === 'rom' ||
+    platform === 'CROSS-PLATFORM' ||
+    platform === 'CROSS_PLATFORM' ||
+    rawCat.includes('retro')
+  ) {
+    return { itemType: 'retro', consoleSlug: normalizedCat || 'retro' };
   }
   return { itemType: 'pc', consoleSlug: null };
 }
