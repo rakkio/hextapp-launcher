@@ -46,9 +46,34 @@ function formatPlaytime(seconds) {
   return `${mins}m`;
 }
 
+const LAUNCH_MODES = [
+  { key: 'pc', label: 'PC (Windows .exe)', itemType: 'pc', consoleSlug: null },
+  { key: 'xbox360', label: 'Xbox 360 (Xenia)', itemType: 'retro', consoleSlug: 'xbox360' },
+  { key: 'xbox', label: 'Xbox', itemType: 'retro', consoleSlug: 'xbox' },
+  { key: 'ps2', label: 'PlayStation 2 (PCSX2)', itemType: 'retro', consoleSlug: 'ps2' },
+  { key: 'ps3', label: 'PlayStation 3 (RPCS3)', itemType: 'retro', consoleSlug: 'ps3' },
+  { key: 'ps1', label: 'PlayStation 1', itemType: 'retro', consoleSlug: 'ps1' },
+  { key: 'psp', label: 'PSP (PPSSPP)', itemType: 'retro', consoleSlug: 'psp' },
+  { key: 'switch', label: 'Nintendo Switch', itemType: 'retro', consoleSlug: 'switch' },
+  { key: 'gamecube-wii', label: 'GameCube / Wii (Dolphin)', itemType: 'retro', consoleSlug: 'gamecube-wii' },
+  { key: 'wii-u', label: 'Nintendo Wii U', itemType: 'retro', consoleSlug: 'wii-u' },
+  { key: '3ds', label: 'Nintendo 3DS', itemType: 'retro', consoleSlug: '3ds' },
+  { key: 'nds', label: 'Nintendo DS', itemType: 'retro', consoleSlug: 'nds' },
+  { key: 'n64', label: 'Nintendo 64', itemType: 'retro', consoleSlug: 'n64' },
+  { key: 'gba', label: 'Game Boy Advance', itemType: 'retro', consoleSlug: 'gba' },
+  { key: 'snes', label: 'Super Nintendo (SNES)', itemType: 'retro', consoleSlug: 'snes' },
+  { key: 'nes', label: 'Nintendo (NES)', itemType: 'retro', consoleSlug: 'nes' },
+  { key: 'dreamcast', label: 'Dreamcast', itemType: 'retro', consoleSlug: 'dreamcast' },
+  { key: 'mega-drive', label: 'Mega Drive / Genesis', itemType: 'retro', consoleSlug: 'mega-drive' },
+  { key: 'android', label: 'Android (APK)', itemType: 'android', consoleSlug: null },
+];
+
 export default function LibraryView({ library, onLaunch, onRefresh, onNavigate, onNotify, onOpenContextMenu }) {
   const { t } = useI18n();
   const [pickingFor, setPickingFor] = useState(null);
+  const [modeFor, setModeFor] = useState(null);
+  const [selectedModeKey, setSelectedModeKey] = useState('pc');
+  const [savingMode, setSavingMode] = useState(false);
   const [candidates, setCandidates] = useState([]);
   const [extractingIso, setExtractingIso] = useState(false);
   const [shieldFor, setShieldFor] = useState(null);
@@ -647,6 +672,20 @@ export default function LibraryView({ library, onLaunch, onRefresh, onNavigate, 
                       </>
                     )}
                     <button
+                      className="btn lib-icon-btn"
+                      title="Cambiar plataforma / cómo abrir (PC, Xbox 360, PS2, Switch...)"
+                      onClick={() => {
+                        const currentKey =
+                          item.itemType === 'retro'
+                            ? item.consoleSlug || 'xbox360'
+                            : item.itemType || 'pc';
+                        setSelectedModeKey(currentKey);
+                        setModeFor(item);
+                      }}
+                    >
+                      <Gamepad2 size={14} />
+                    </button>
+                    <button
                       className="btn btn-danger lib-icon-btn"
                       title="Desinstalar"
                       onClick={() => removeItem(item)}
@@ -658,6 +697,68 @@ export default function LibraryView({ library, onLaunch, onRefresh, onNavigate, 
               </div>
             );
           })}
+        </div>
+      )}
+
+      {modeFor && (
+        <div className="modal-backdrop" onClick={() => !savingMode && setModeFor(null)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 440 }}>
+            <h2 className="title" style={{ fontSize: 18, marginBottom: 6 }}>
+              Cómo abrir — {modeFor.title}
+            </h2>
+            <p className="subtitle" style={{ marginBottom: 14 }}>
+              Si la base de datos lo marcó con una plataforma incorrecta, elige aquí si se abre como PC o con un emulador específico.
+            </p>
+            <select
+              value={selectedModeKey}
+              onChange={(e) => setSelectedModeKey(e.target.value)}
+              disabled={savingMode}
+              style={{
+                width: '100%',
+                padding: '10px 12px',
+                borderRadius: 10,
+                background: 'rgba(255,255,255,0.06)',
+                color: '#fff',
+                border: '1px solid rgba(255,255,255,0.14)',
+                marginBottom: 16,
+              }}
+            >
+              {LAUNCH_MODES.map((m) => (
+                <option key={m.key} value={m.key} style={{ background: '#12131c', color: '#fff' }}>
+                  {m.label}
+                </option>
+              ))}
+            </select>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button className="btn" disabled={savingMode} onClick={() => setModeFor(null)}>
+                Cancelar
+              </button>
+              <button
+                className="btn btn-primary"
+                disabled={savingMode}
+                onClick={async () => {
+                  const chosen = LAUNCH_MODES.find((m) => m.key === selectedModeKey) || LAUNCH_MODES[0];
+                  setSavingMode(true);
+                  try {
+                    await invokeCmd('set_item_launch_mode', {
+                      itemId: modeFor.id,
+                      itemType: chosen.itemType,
+                      consoleSlug: chosen.consoleSlug,
+                    });
+                    onNotify?.(`${modeFor.title} actualizado a ${chosen.label}.`, 'success');
+                    setModeFor(null);
+                    onRefresh?.();
+                  } catch (err) {
+                    onNotify?.(`Error cambiando modo: ${err}`, 'error');
+                  } finally {
+                    setSavingMode(false);
+                  }
+                }}
+              >
+                {savingMode ? 'Guardando...' : 'Guardar modo'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
 

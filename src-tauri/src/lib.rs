@@ -502,6 +502,66 @@ async fn scan_executables(install_path: String, title: Option<String>) -> Vec<Ex
 }
 
 #[tauri::command]
+fn set_item_launch_mode(
+    state: State<'_, AppState>,
+    item_id: String,
+    item_type: String,
+    console_slug: Option<String>,
+) -> Result<LibraryItem, String> {
+    let clean_type = item_type.trim().to_ascii_lowercase();
+    if !matches!(clean_type.as_str(), "pc" | "retro" | "android") {
+        return Err(format!("Unsupported item_type: {item_type}"));
+    }
+
+    let mut lib = state.library.lock().unwrap();
+    let item = lib
+        .iter_mut()
+        .find(|i| i.id == item_id)
+        .ok_or_else(|| "Item not found".to_string())?;
+
+    item.item_type = clean_type.clone();
+    item.console_slug = if clean_type == "retro" {
+        console_slug
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+
+    let install_path = PathBuf::from(&item.install_path);
+    if clean_type == "pc" {
+        let cands = detector::scan_pc_executables(&install_path);
+        if let Some(best) = cands.first() {
+            item.executable_path = Some(best.path.clone());
+            item.is_installer = best.is_installer;
+            item.status = "installed".to_string();
+        } else {
+            item.executable_path = None;
+            item.is_installer = false;
+            item.status = "needs_exe_selection".to_string();
+        }
+    } else if clean_type == "retro" {
+        if item
+            .executable_path
+            .as_deref()
+            .map(|p| p.to_ascii_lowercase().ends_with(".exe"))
+            .unwrap_or(false)
+        {
+            item.executable_path = None;
+        }
+        item.is_installer = false;
+        item.status = "installed".to_string();
+    } else {
+        item.is_installer = false;
+        item.status = "installed".to_string();
+    }
+
+    let updated = item.clone();
+    save_json(&state.data_dir.join("library.json"), &*lib)?;
+    Ok(updated)
+}
+
+#[tauri::command]
 fn set_item_executable(
     state: State<'_, AppState>,
     item_id: String,
@@ -3232,6 +3292,7 @@ pub fn run() {
             get_registry_json,
             scan_executables,
             set_item_executable,
+            set_item_launch_mode,
             extract_isos_in_item,
             get_sandbox_capabilities,
             set_item_isolation_policy,
