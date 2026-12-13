@@ -349,6 +349,197 @@ pub fn find_rom_file(root: &Path, extensions: &[String]) -> Option<PathBuf> {
     None
 }
 
+fn dir_has_xbox360_cues(dir: &Path) -> bool {
+    if dir.join("$SystemUpdate").exists() {
+        return true;
+    }
+    if let Ok(rd) = fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                let low = ext.to_ascii_lowercase();
+                if low == "xex" || low == "dvd" {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn read_slice_at(file: &mut fs::File, offset: u64, len: usize) -> Vec<u8> {
+    use std::io::{Read, Seek, SeekFrom};
+    if file.seek(SeekFrom::Start(offset)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; len];
+    let n = file.read(&mut buf).unwrap_or(0);
+    buf.truncate(n);
+    buf
+}
+
+fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Inspects an `.iso` (plus sibling files and binary magic) to classify whether it
+/// belongs to a retro console (`"xbox360"`, `"gamecube-wii"`, `"psp"`, `"ps2"`, `"ps1"`)
+/// or is a PC Windows ISO (`None`).
+pub fn classify_iso_console(iso_path: &Path, install_dir: &Path) -> Option<&'static str> {
+    let fname = iso_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    // 1. Filename / extension cues that are unambiguous
+    if fname.ends_with(".nkit.iso")
+        || fname.ends_with(".rvz")
+        || fname.ends_with(".wbfs")
+        || fname.ends_with(".gcm")
+        || fname.ends_with(".gcz")
+        || fname.ends_with(".ciso")
+        || fname.contains("(wii)")
+        || fname.contains("(gamecube)")
+    {
+        return Some("gamecube-wii");
+    }
+
+    // 2. Sibling folder cues for Xbox 360 (.dvd, .xex, $SystemUpdate)
+    if dir_has_xbox360_cues(install_dir)
+        || iso_path
+            .parent()
+            .map(dir_has_xbox360_cues)
+            .unwrap_or(false)
+    {
+        return Some("xbox360");
+    }
+
+    // 3. Binary header / magic inspection (< 1 ms, bounded reads)
+    if let Ok(mut f) = fs::File::open(iso_path) {
+        let head = read_slice_at(&mut f, 0, 64);
+        if head.len() >= 0x20 {
+            // Wii disc magic at 0x18: 5D 1C 9E A3
+            if &head[0x18..0x1C] == [0x5D, 0x1C, 0x9E, 0xA3] {
+                return Some("gamecube-wii");
+            }
+            // GameCube disc magic at 0x1C: C2 33 9F 3D
+            if &head[0x1C..0x20] == [0xC2, 0x33, 0x9F, 0x3D] {
+                return Some("gamecube-wii");
+            }
+        }
+
+        // Xbox / Xbox 360 XGD magic at known partition offsets
+        for off in [0x0001_0000u64, 0x0004_0000, 0x0209_0000, 0x0FD9_0000, 0x1831_0000] {
+            let sig = read_slice_at(&mut f, off, 32);
+            if bytes_contains(&sig, b"MICROSOFT*XBOX*MEDIA") {
+                return Some("xbox360");
+            }
+        }
+
+        // ISO9660 primary volume descriptor + root directory (32 KB .. 256 KB)
+        let iso_region = read_slice_at(&mut f, 0x8000, 224 * 1024);
+        if !iso_region.is_empty() {
+            if bytes_contains(&iso_region, b"PSP_GAME")
+                || bytes_contains(&iso_region, b"UMD_DATA.BIN")
+            {
+                return Some("psp");
+            }
+            if bytes_contains(&iso_region, b"BOOT2")
+                || bytes_contains(&iso_region, b"cdrom0:")
+                || bytes_contains(&iso_region, b"SLUS_")
+                || bytes_contains(&iso_region, b"SLES_")
+                || bytes_contains(&iso_region, b"SCUS_")
+                || bytes_contains(&iso_region, b"SLPM_")
+            {
+                return Some("ps2");
+            }
+            if bytes_contains(&iso_region, b"PLAYSTATION")
+                && !bytes_contains(&iso_region, b"SETUP.EXE")
+            {
+                return Some("ps1");
+            }
+        }
+    }
+
+    // 4. Fallback filename cues when header didn't match PC-like markers
+    if fname.contains("xbox360") || fname.contains("xbox 360") || fname.contains(".360.") || fname.contains("x360") {
+        return Some("xbox360");
+    }
+    if fname.contains("(psp)") || fname.contains("[psp]") {
+        return Some("psp");
+    }
+    if fname.contains("(ps2)") || fname.contains("[ps2]") {
+        return Some("ps2");
+    }
+    if fname.contains("(ps1)") || fname.contains("(psx)") || fname.contains("[ps1]") {
+        return Some("ps1");
+    }
+
+    None
+}
+
+/// Scans `install_dir` for unambiguous console ROMs or console ISOs, returning
+/// `(console_slug, rom_path)` matching keys in `emulators-registry.json`.
+pub fn detect_non_pc_rom(install_dir: &Path) -> Option<(&'static str, PathBuf)> {
+    const EXT_CONSOLE_MAP: &[(&str, &str)] = &[
+        (".xex", "xbox360"),
+        (".rvz", "gamecube-wii"),
+        (".wbfs", "gamecube-wii"),
+        (".gcm", "gamecube-wii"),
+        (".gcz", "gamecube-wii"),
+        (".ciso", "gamecube-wii"),
+        (".z64", "n64"),
+        (".n64", "n64"),
+        (".v64", "n64"),
+        (".nds", "nds"),
+        (".dsi", "nds"),
+        (".gba", "gba"),
+        (".gbc", "game-boy"),
+        (".gb", "game-boy"),
+        (".sfc", "snes"),
+        (".smc", "snes"),
+        (".nes", "nes"),
+        (".cso", "psp"),
+        (".cdi", "dreamcast"),
+        (".gdi", "dreamcast"),
+        (".md", "mega-drive"),
+        (".gen", "mega-drive"),
+        (".pbp", "ps1"),
+    ];
+
+    for (ext, console) in EXT_CONSOLE_MAP {
+        if let Some(p) = find_rom_file(install_dir, &[(*ext).to_string()]) {
+            return Some((*console, p));
+        }
+    }
+
+    if let Some(iso_path) = find_rom_file(install_dir, &[".iso".to_string()]) {
+        if let Some(console) = classify_iso_console(&iso_path, install_dir) {
+            return Some((console, iso_path));
+        }
+    }
+
+    if let Some(chd_or_cue) = find_rom_file(install_dir, &[".chd".to_string(), ".cue".to_string()]) {
+        let lower = chd_or_cue.to_string_lossy().to_ascii_lowercase();
+        let console = if lower.contains("dreamcast") {
+            "dreamcast"
+        } else if lower.contains("ps2") || lower.contains("playstation 2") {
+            "ps2"
+        } else if lower.contains("psp") {
+            "psp"
+        } else {
+            "ps1"
+        };
+        return Some((console, chd_or_cue));
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,6 +610,45 @@ mod tests {
         let exts = vec![".chd".into(), ".cue".into(), ".bin".into()];
         let picked = find_rom_file(&dir, &exts).unwrap();
         assert_eq!(picked.file_name().unwrap(), "disc.cue");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classifies_console_isos_vs_pc_isos() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("hextapp_iso_cls_{unique}"));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Wii magic at 0x18
+        let wii_iso = dir.join("game_wii.iso");
+        let mut wii_bytes = vec![0u8; 64];
+        wii_bytes[0x18..0x1C].copy_from_slice(&[0x5D, 0x1C, 0x9E, 0xA3]);
+        fs::write(&wii_iso, wii_bytes).unwrap();
+        assert_eq!(classify_iso_console(&wii_iso, &dir), Some("gamecube-wii"));
+
+        // 2. GameCube magic at 0x1C
+        let gc_iso = dir.join("game_gc.iso");
+        let mut gc_bytes = vec![0u8; 64];
+        gc_bytes[0x1C..0x20].copy_from_slice(&[0xC2, 0x33, 0x9F, 0x3D]);
+        fs::write(&gc_iso, gc_bytes).unwrap();
+        assert_eq!(classify_iso_console(&gc_iso, &dir), Some("gamecube-wii"));
+
+        // 3. PC Scene ISO (no console magic/cues)
+        let pc_iso = dir.join("codex-ben.10.iso");
+        fs::write(&pc_iso, vec![0u8; 128]).unwrap();
+        assert_eq!(classify_iso_console(&pc_iso, &dir), None);
+
+        // 4. Xbox 360 via .dvd sibling cue
+        let x360_dir = dir.join("x360");
+        fs::create_dir_all(&x360_dir).unwrap();
+        let x360_iso = x360_dir.join("mkke.iso");
+        fs::write(&x360_iso, vec![0u8; 64]).unwrap();
+        fs::write(x360_dir.join("mkke.dvd"), b"LayerBreak=1913760").unwrap();
+        assert_eq!(classify_iso_console(&x360_iso, &x360_dir), Some("xbox360"));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -133,14 +133,23 @@ pub fn extract_archive(archive_path: &Path, output_dir: &Path) -> Result<Vec<Pat
         "zip" => extract_zip(archive_path, output_dir),
         "7z" => {
             if let Err(err) = sevenz_rust::decompress_file(archive_path, output_dir) {
-                if extract_7z_external(archive_path, output_dir).is_ok() {
+                if extract_with_7z_cli(archive_path, output_dir).is_ok()
+                    || extract_with_bsdtar(archive_path, output_dir, "7z").is_ok()
+                {
                     return collect_files(output_dir);
                 }
                 return Err(format!("7z extraction failed: {err}"));
             }
             collect_files(output_dir)
         }
-        "rar" => extract_with_bsdtar(archive_path, output_dir, "RAR"),
+        "rar" => {
+            if extract_with_7z_cli(archive_path, output_dir).is_ok()
+                || extract_with_unrar(archive_path, output_dir).is_ok()
+            {
+                return collect_files(output_dir);
+            }
+            extract_with_bsdtar(archive_path, output_dir, "RAR")
+        }
         "iso" => extract_iso(archive_path, output_dir),
         other => Err(format!("Unsupported archive format: .{other}")),
     }
@@ -164,7 +173,7 @@ fn extract_with_bsdtar(archive_path: &Path, output_dir: &Path, label: &str) -> R
     collect_files(output_dir)
 }
 
-fn extract_7z_external(archive_path: &Path, output_dir: &Path) -> Result<(), String> {
+fn extract_with_7z_cli(archive_path: &Path, output_dir: &Path) -> Result<(), String> {
     let candidates: &[&str] = &[
         "7z",
         r"C:\Program Files\7-Zip\7z.exe",
@@ -186,7 +195,149 @@ fn extract_7z_external(archive_path: &Path, output_dir: &Path) -> Result<(), Str
             }
         }
     }
-    extract_with_bsdtar(archive_path, output_dir, "7z").map(|_| ())
+    Err("7z CLI not available or failed".to_string())
+}
+
+fn extract_with_unrar(archive_path: &Path, output_dir: &Path) -> Result<(), String> {
+    let candidates: &[&str] = &[
+        "unrar",
+        r"C:\Program Files\WinRAR\UnRAR.exe",
+        r"C:\Program Files (x86)\WinRAR\UnRAR.exe",
+    ];
+    let mut dest = output_dir.to_string_lossy().to_string();
+    if !dest.ends_with('\\') && !dest.ends_with('/') {
+        dest.push(std::path::MAIN_SEPARATOR);
+    }
+    for bin in candidates {
+        let mut cmd = std::process::Command::new(bin);
+        cmd.arg("x").arg("-y").arg("-o+").arg(archive_path).arg(&dest);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                return Ok(());
+            }
+        }
+    }
+    Err("UnRAR not available or failed".to_string())
+}
+
+fn is_secondary_rar_volume(name_lower: &str) -> bool {
+    if !name_lower.ends_with(".rar") {
+        return false;
+    }
+    let stem = &name_lower[..name_lower.len() - 4];
+    if let Some(pos) = stem.rfind(".part") {
+        let digits = &stem[pos + 5..];
+        if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+            return digits.parse::<u32>().map(|n| n > 1).unwrap_or(false);
+        }
+    }
+    false
+}
+
+/// Recursively unpacks nested archives (.rar, .7z, .zip, .nx6r, .nxs6, .nxs) and
+/// PC-only .iso files (when `should_extract_iso(path)` returns true) up to 2 passes.
+/// Console ISOs (Xbox 360, Wii, GameCube, PS2, PSP, PS1) and APKs are never unpacked.
+pub fn unpack_nested_archives<F>(root: &Path, delete_after: bool, should_extract_iso: F) -> usize
+where
+    F: Fn(&Path) -> bool,
+{
+    let mut extracted_count = 0usize;
+    let mut attempted: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+
+    for _pass in 0..2 {
+        let mut found_archives: Vec<PathBuf> = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&dir) else { continue };
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                    continue;
+                }
+                if attempted.contains(&p) {
+                    continue;
+                }
+                let name_lower = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if is_secondary_rar_volume(&name_lower) {
+                    continue;
+                }
+                let ext = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let is_nested = match ext.as_str() {
+                    "rar" | "7z" | "nx6r" | "nxs6" | "nxs" | "nxar" => true,
+                    "zip" => {
+                        // Only unpack nested .zip if it's large (> 5 MB) so tiny asset zips inside games stay intact
+                        fs::metadata(&p).map(|m| m.len() >= 5 * 1024 * 1024).unwrap_or(false)
+                    }
+                    "iso" => should_extract_iso(&p),
+                    _ => false,
+                };
+                if is_nested {
+                    found_archives.push(p);
+                }
+            }
+        }
+
+        if found_archives.is_empty() {
+            break;
+        }
+
+        let mut extracted_this_pass = 0usize;
+        for arc in found_archives {
+            attempted.insert(arc.clone());
+            let target_dir = arc.parent().unwrap_or(root).to_path_buf();
+            if extract_archive(&arc, &target_dir).is_ok() {
+                extracted_count += 1;
+                extracted_this_pass += 1;
+                if delete_after {
+                    let name_lower = arc
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    // If this was .part1.rar / .part01.rar, also clean sibling .partN.rar volumes
+                    if name_lower.ends_with(".rar") {
+                        let stem = &name_lower[..name_lower.len() - 4];
+                        if let Some(pos) = stem.rfind(".part") {
+                            let prefix = &stem[..pos + 5];
+                            if let Ok(rd) = fs::read_dir(&target_dir) {
+                                for entry in rd.flatten() {
+                                    let ep = entry.path();
+                                    let en = ep
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("")
+                                        .to_ascii_lowercase();
+                                    if en.starts_with(prefix) && en.ends_with(".rar") {
+                                        let _ = fs::remove_file(&ep);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let _ = fs::remove_file(&arc);
+                }
+            }
+        }
+        if extracted_this_pass == 0 {
+            break;
+        }
+    }
+
+    extracted_count
 }
 
 fn extract_iso(iso_path: &Path, output_dir: &Path) -> Result<Vec<PathBuf>, String> {
@@ -229,7 +380,15 @@ fn extract_iso(iso_path: &Path, output_dir: &Path) -> Result<Vec<PathBuf>, Strin
         }
     }
 
-    // Fallback (or non-Windows): bsdtar for standard ISO9660 images.
+    // Fallback 1: 7z CLI (handles ISO9660 + UDF reliably when Mount-DiskImage fails)
+    if extract_with_7z_cli(iso_path, output_dir).is_ok() {
+        let files = collect_files(output_dir)?;
+        if !files.is_empty() {
+            return Ok(files);
+        }
+    }
+
+    // Fallback 2 (or non-Windows): bsdtar for standard ISO9660 images.
     let mut cmd = std::process::Command::new("tar");
     cmd.arg("-xf").arg(iso_path).arg("-C").arg(output_dir);
     #[cfg(target_os = "windows")]

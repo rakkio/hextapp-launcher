@@ -659,37 +659,20 @@ fn send_android_key(state: State<'_, AppState>, keycode: i32) -> Result<(), Stri
     Ok(())
 }
 
-fn is_xbox360_iso_root(dir: &Path) -> bool {
-    if dir.join("$SystemUpdate").exists() {
-        return true;
-    }
-    if let Ok(rd) = fs::read_dir(dir) {
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
-                let low = ext.to_ascii_lowercase();
-                if low == "xex" || low == "dvd" {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-fn link_xbox360_iso(
+fn link_console_rom(
     state: &State<'_, AppState>,
     item_id: &str,
-    iso_path: &Path,
+    console: &str,
+    rom_path: &Path,
 ) -> Vec<ExecutableCandidate> {
-    let iso_str = iso_path.to_string_lossy().to_string();
-    let iso_size = fs::metadata(iso_path).map(|m| m.len()).unwrap_or(0);
+    let rom_str = rom_path.to_string_lossy().to_string();
+    let rom_size = fs::metadata(rom_path).map(|m| m.len()).unwrap_or(0);
     {
         let mut lib = state.library.lock().unwrap();
         if let Some(item) = lib.iter_mut().find(|i| i.id == item_id) {
             item.item_type = "retro".to_string();
-            item.console_slug = Some("xbox360".to_string());
-            item.executable_path = Some(iso_str.clone());
+            item.console_slug = Some(console.to_string());
+            item.executable_path = Some(rom_str.clone());
             item.is_installer = false;
             item.status = "installed".to_string();
             let _ = save_json(&state.data_dir.join("library.json"), &*lib);
@@ -697,13 +680,155 @@ fn link_xbox360_iso(
     }
     vec![ExecutableCandidate {
         name: format!(
-            "{} (Xbox 360 · Xenia)",
-            iso_path.file_name().and_then(|n| n.to_str()).unwrap_or("game.iso")
+            "{} ({})",
+            rom_path.file_name().and_then(|n| n.to_str()).unwrap_or("game.rom"),
+            console.to_uppercase()
         ),
-        path: iso_str,
+        path: rom_str,
         is_installer: false,
-        size_bytes: iso_size,
+        size_bytes: rom_size,
     }]
+}
+
+struct PreparedPayload {
+    item_type: String,
+    console_slug: Option<String>,
+    executable_path: Option<String>,
+    is_installer: bool,
+    status: String,
+}
+
+/// Unpacks nested archives (.rar, .7z, .zip, .nx6r, .nxs6) and PC-only .iso files
+/// (never unpacking console ISOs or APKs), then classifies the real platform/console
+/// and selects the best executable or ROM.
+async fn prepare_and_detect_installed_item(
+    install_dir: PathBuf,
+    initial_item_type: String,
+    initial_console_slug: Option<String>,
+    delete_nested_archives: bool,
+) -> Result<PreparedPayload, String> {
+    tokio::task::spawn_blocking(move || -> Result<PreparedPayload, String> {
+        let mut item_type = initial_item_type;
+        let mut console_slug = initial_console_slug;
+
+        // 1. Unpack nested archives (.rar/.7z/.zip/.nx6r/.nxs6) and PC-only .iso files.
+        //    Console ISOs (Xbox 360, Wii, GameCube, PS2, PSP, PS1) are detected BEFORE
+        //    extraction so they are preserved intact for their emulator.
+        if item_type != "android" {
+            let dir_for_iso = install_dir.clone();
+            let is_retro = item_type == "retro";
+            nexus_extractor::unpack_nested_archives(&install_dir, delete_nested_archives, move |iso_p| {
+                if is_retro {
+                    return false;
+                }
+                detector::classify_iso_console(iso_p, &dir_for_iso).is_none()
+            });
+        }
+
+        // 2. Android APK check
+        if item_type == "android" {
+            let apk = detector::find_rom_file(&install_dir, &[".apk".to_string()])
+                .map(|p| p.to_string_lossy().to_string());
+            return Ok(PreparedPayload {
+                item_type: "android".to_string(),
+                console_slug: None,
+                executable_path: apk,
+                is_installer: false,
+                status: "installed".to_string(),
+            });
+        }
+
+        // 3. Retro explicit mode (re-verify ROM, or auto-detect console if registry didn't match)
+        if item_type == "retro" {
+            let reg = emulators::load_registry()?;
+            let rom = console_slug
+                .as_deref()
+                .and_then(|c| reg.systems.get(c))
+                .and_then(|sys| detector::find_rom_file(&install_dir, &sys.extensions));
+            if let Some(found_rom) = rom {
+                return Ok(PreparedPayload {
+                    item_type: "retro".to_string(),
+                    console_slug,
+                    executable_path: Some(found_rom.to_string_lossy().to_string()),
+                    is_installer: false,
+                    status: "installed".to_string(),
+                });
+            }
+            if let Some((detected_console, detected_rom)) = detector::detect_non_pc_rom(&install_dir) {
+                return Ok(PreparedPayload {
+                    item_type: "retro".to_string(),
+                    console_slug: Some(detected_console.to_string()),
+                    executable_path: Some(detected_rom.to_string_lossy().to_string()),
+                    is_installer: false,
+                    status: "installed".to_string(),
+                });
+            }
+            // Fall through: if DB mislabeled a PC game as retro and it actually has .exe files
+            let pc_cands = detector::scan_pc_executables(&install_dir);
+            if let Some(best) = pc_cands.first() {
+                return Ok(PreparedPayload {
+                    item_type: "pc".to_string(),
+                    console_slug: None,
+                    executable_path: Some(best.path.clone()),
+                    is_installer: best.is_installer,
+                    status: "installed".to_string(),
+                });
+            }
+            return Ok(PreparedPayload {
+                item_type: "retro".to_string(),
+                console_slug,
+                executable_path: None,
+                is_installer: false,
+                status: "installed".to_string(),
+            });
+        }
+
+        // 4. PC mode: scan for Windows executables first
+        let candidates = detector::scan_pc_executables(&install_dir);
+        if let Some(best) = candidates.first() {
+            return Ok(PreparedPayload {
+                item_type: "pc".to_string(),
+                console_slug: None,
+                executable_path: Some(best.path.clone()),
+                is_installer: best.is_installer,
+                status: "installed".to_string(),
+            });
+        }
+
+        // 5. No PC executable found -> auto-detect console ISO/ROM (Xbox 360, Wii/GC, PS2, PSP, PS1, N64...)
+        if let Some((detected_console, detected_rom)) = detector::detect_non_pc_rom(&install_dir) {
+            item_type = "retro".to_string();
+            console_slug = Some(detected_console.to_string());
+            return Ok(PreparedPayload {
+                item_type,
+                console_slug,
+                executable_path: Some(detected_rom.to_string_lossy().to_string()),
+                is_installer: false,
+                status: "installed".to_string(),
+            });
+        }
+
+        // 6. Fallback Android APK mislabeled as PC
+        if let Some(apk) = detector::find_rom_file(&install_dir, &[".apk".to_string()]) {
+            return Ok(PreparedPayload {
+                item_type: "android".to_string(),
+                console_slug: None,
+                executable_path: Some(apk.to_string_lossy().to_string()),
+                is_installer: false,
+                status: "installed".to_string(),
+            });
+        }
+
+        Ok(PreparedPayload {
+            item_type,
+            console_slug,
+            executable_path: None,
+            is_installer: false,
+            status: "needs_exe_selection".to_string(),
+        })
+    })
+    .await
+    .map_err(|e| format!("Prepare payload task error: {e}"))?
 }
 
 #[tauri::command]
@@ -711,42 +836,42 @@ async fn extract_isos_in_item(
     state: State<'_, AppState>,
     item_id: String,
 ) -> Result<Vec<ExecutableCandidate>, String> {
-    let install_path = {
+    let (install_path, item_type, console_slug) = {
         let lib = state.library.lock().unwrap();
         let item = lib
             .iter()
             .find(|i| i.id == item_id)
             .ok_or_else(|| "Item not found".to_string())?;
-        PathBuf::from(&item.install_path)
+        (
+            PathBuf::from(&item.install_path),
+            item.item_type.clone(),
+            item.console_slug.clone(),
+        )
     };
 
-    let iso_path = detector::find_rom_file(&install_path, &[".iso".to_string()])
-        .ok_or_else(|| "No se encontró ningún archivo .iso en la carpeta del juego.".to_string())?;
+    // Unpack nested archives (.rar/.7z/.zip) and PC ISOs, while auto-wiring console ISOs/ROMs
+    let prepared = prepare_and_detect_installed_item(
+        install_path.clone(),
+        item_type,
+        console_slug,
+        false,
+    )
+    .await?;
 
-    // If this folder is already an Xbox 360 XGD2/XEX image, wire it directly to Xenia!
-    if is_xbox360_iso_root(&install_path) {
-        return Ok(link_xbox360_iso(&state, &item_id, &iso_path));
+    if prepared.item_type == "retro" {
+        if let (Some(console), Some(rom_str)) = (&prepared.console_slug, &prepared.executable_path) {
+            return Ok(link_console_rom(&state, &item_id, console, Path::new(rom_str)));
+        }
     }
 
-    let iso_clone = iso_path.clone();
-    let install_clone = install_path.clone();
-    let cands = tokio::task::spawn_blocking(move || {
-        let _ = nexus_extractor::extract_archive(&iso_clone, &install_clone);
-        Ok::<Vec<ExecutableCandidate>, String>(detector::scan_pc_executables(&install_clone))
-    })
-    .await
-    .map_err(|e| format!("ISO extract task error: {e}"))??;
+    let cands = detector::scan_pc_executables(&install_path);
 
-    // If no Windows .exe was found after extraction and it's an Xbox 360 ISO, switch to Xenia!
-    if cands.is_empty() && is_xbox360_iso_root(&install_path) {
-        return Ok(link_xbox360_iso(&state, &item_id, &iso_path));
-    }
-
-    // Auto-select the best detected executable (e.g. setup.exe) in library.json so the
-    // card immediately switches from "needs_exe_selection" to "Ejecutar Setup" / "Jugar".
+    // Auto-select the best detected executable (e.g. game.exe or setup.exe) in library.json
     if let Some(best) = cands.first() {
         let mut lib = state.library.lock().unwrap();
         if let Some(item) = lib.iter_mut().find(|i| i.id == item_id) {
+            item.item_type = "pc".to_string();
+            item.console_slug = None;
             item.executable_path = Some(best.path.clone());
             item.is_installer = best.is_installer;
             item.status = "installed".to_string();
@@ -902,13 +1027,66 @@ async fn apply_item_firewall_elevated(
     state: State<'_, AppState>,
     item_id: String,
 ) -> Result<String, String> {
-    let item = {
+    let mut item = {
         let lib = state.library.lock().unwrap();
         lib.iter()
             .find(|i| i.id == item_id)
             .cloned()
             .ok_or_else(|| "Item not found in library".to_string())?
     };
+
+    // Auto-heal on launch: if executablePath is missing, deleted, or still points to an
+    // unextracted archive/PC ISO, automatically unpack nested archives & PC ISOs and
+    // re-detect the real platform/console/executable before launching.
+    let needs_heal = match item.executable_path.as_deref() {
+        None => true,
+        Some(p) => {
+            let path_obj = Path::new(p);
+            if !path_obj.exists() {
+                true
+            } else if item.item_type == "pc" {
+                let low = p.to_ascii_lowercase();
+                low.ends_with(".iso")
+                    || low.ends_with(".rar")
+                    || low.ends_with(".7z")
+                    || low.ends_with(".zip")
+                    || low.ends_with(".nx6r")
+                    || low.ends_with(".nxs6")
+            } else {
+                false
+            }
+        }
+    };
+    if needs_heal {
+        let install_dir = PathBuf::from(&item.install_path);
+        if install_dir.exists() {
+            if let Ok(prepared) = prepare_and_detect_installed_item(
+                install_dir,
+                item.item_type.clone(),
+                item.console_slug.clone(),
+                false,
+            )
+            .await
+            {
+                if prepared.executable_path.is_some() {
+                    item.item_type = prepared.item_type.clone();
+                    item.console_slug = prepared.console_slug.clone();
+                    item.executable_path = prepared.executable_path.clone();
+                    item.is_installer = prepared.is_installer;
+                    item.status = prepared.status.clone();
+                    let mut lib = state.library.lock().unwrap();
+                    if let Some(entry) = lib.iter_mut().find(|i| i.id == item_id) {
+                        entry.item_type = prepared.item_type;
+                        entry.console_slug = prepared.console_slug;
+                        entry.executable_path = prepared.executable_path;
+                        entry.is_installer = prepared.is_installer;
+                        entry.status = prepared.status;
+                        let _ = save_json(&state.data_dir.join("library.json"), &*lib);
+                    }
+                }
+            }
+        }
+    }
     let exe = item
         .executable_path
         .as_deref()
@@ -932,13 +1110,66 @@ async fn launch_game(
     state: State<'_, AppState>,
     item_id: String,
 ) -> Result<Option<pc_sandbox::SandboxLaunchResult>, String> {
-    let item = {
+    let mut item = {
         let lib = state.library.lock().unwrap();
         lib.iter()
             .find(|i| i.id == item_id)
             .cloned()
             .ok_or_else(|| "Item not found in library".to_string())?
     };
+
+    // Auto-heal on launch: if executablePath is missing, deleted, or still points to an
+    // unextracted archive/PC ISO, automatically unpack nested archives & PC ISOs and
+    // re-detect the real platform/console/executable before launching.
+    let needs_heal = match item.executable_path.as_deref() {
+        None => true,
+        Some(p) => {
+            let path_obj = Path::new(p);
+            if !path_obj.exists() {
+                true
+            } else if item.item_type == "pc" {
+                let low = p.to_ascii_lowercase();
+                low.ends_with(".iso")
+                    || low.ends_with(".rar")
+                    || low.ends_with(".7z")
+                    || low.ends_with(".zip")
+                    || low.ends_with(".nx6r")
+                    || low.ends_with(".nxs6")
+            } else {
+                false
+            }
+        }
+    };
+    if needs_heal {
+        let install_dir = PathBuf::from(&item.install_path);
+        if install_dir.exists() {
+            if let Ok(prepared) = prepare_and_detect_installed_item(
+                install_dir,
+                item.item_type.clone(),
+                item.console_slug.clone(),
+                false,
+            )
+            .await
+            {
+                if prepared.executable_path.is_some() {
+                    item.item_type = prepared.item_type.clone();
+                    item.console_slug = prepared.console_slug.clone();
+                    item.executable_path = prepared.executable_path.clone();
+                    item.is_installer = prepared.is_installer;
+                    item.status = prepared.status.clone();
+                    let mut lib = state.library.lock().unwrap();
+                    if let Some(entry) = lib.iter_mut().find(|i| i.id == item_id) {
+                        entry.item_type = prepared.item_type;
+                        entry.console_slug = prepared.console_slug;
+                        entry.executable_path = prepared.executable_path;
+                        entry.is_installer = prepared.is_installer;
+                        entry.status = prepared.status;
+                        let _ = save_json(&state.data_dir.join("library.json"), &*lib);
+                    }
+                }
+            }
+        }
+    }
 
     let is_apk_file = item
         .executable_path
@@ -2456,68 +2687,18 @@ async fn download_and_install_item(
         }
     } // end if !installed_via_chunks
 
-    let mut item_type = item_type;
-    let (exe_path, is_installer, status) = if item_type == "android" {
-        let apk = detector::find_rom_file(&install_dir, &[".apk".to_string()])
-            .map(|p| p.to_string_lossy().to_string());
-        (apk, false, "installed".to_string())
-    } else if item_type == "retro" {
-        let reg = emulators::load_registry()?;
-        let rom = console_slug
-            .as_deref()
-            .and_then(|c| reg.systems.get(c))
-            .and_then(|sys| detector::find_rom_file(&install_dir, &sys.extensions))
-            .map(|p| p.to_string_lossy().to_string());
-        (rom, false, "installed".to_string())
-    } else {
-        let mut candidates = detector::scan_pc_executables(&install_dir);
-        if candidates.is_empty() {
-            if let Some(iso_path) = detector::find_rom_file(&install_dir, &[".iso".to_string()]) {
-                let iso_clone = iso_path.clone();
-                let dir_clone = install_dir.clone();
-                if tokio::task::spawn_blocking(move || {
-                    nexus_extractor::extract_archive(&iso_clone, &dir_clone)
-                })
-                .await
-                .map_err(|e| format!("ISO task error: {e}"))?
-                .is_ok()
-                {
-                    candidates = detector::scan_pc_executables(&install_dir);
-                }
-            }
-        }
-        if candidates.is_empty() {
-            if let Some(apk) = detector::find_rom_file(&install_dir, &[".apk".to_string()]) {
-                item_type = "android".to_string();
-                (
-                    Some(apk.to_string_lossy().to_string()),
-                    false,
-                    "installed".to_string(),
-                )
-            } else {
-                (None, false, "needs_exe_selection".to_string())
-            }
-        } else if candidates.len() == 1 {
-            (
-                Some(candidates[0].path.clone()),
-                candidates[0].is_installer,
-                "installed".to_string(),
-            )
-        } else if let Some(first) = candidates.first() {
-            // Auto-pick primary candidate, UI can still offer switcher if >1.
-            (
-                Some(first.path.clone()),
-                first.is_installer,
-                if candidates.len() > 1 {
-                    "needs_exe_selection".to_string()
-                } else {
-                    "installed".to_string()
-                },
-            )
-        } else {
-            (None, false, "needs_exe_selection".to_string())
-        }
-    };
+    let prepared = prepare_and_detect_installed_item(
+        install_dir.clone(),
+        item_type,
+        console_slug,
+        settings.delete_archive_after_extract,
+    )
+    .await?;
+    let item_type = prepared.item_type;
+    let console_slug = prepared.console_slug;
+    let exe_path = prepared.executable_path;
+    let is_installer = prepared.is_installer;
+    let status = prepared.status;
 
     let item = LibraryItem {
         id: id.clone(),
